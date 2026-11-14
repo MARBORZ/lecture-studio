@@ -12,6 +12,10 @@
   <sub>Alpha: it works, but expect rough edges. Report bugs with the Feedback button in the app.</sub>
 </p>
 
+<p align="center">
+  <b>English</b> · <a href="README.no.md">Norsk</a>
+</p>
+
 ---
 
 Takes a recorded lecture or screencast, cuts the silence, transcribes it and writes short notes with clickable timecodes. Then you can ask questions across lessons and jump to the moment in the video where the answer is. Runs on your computer, video stays there.
