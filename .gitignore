@@ -21,3 +21,11 @@ __pycache__/
 dist/
 
 # Local editor/agent tooling with machine-specific paths
+node_modules/
+.env.*
+!.env.example
+.vscode/
+.idea/
+.claude/
+CLAUDE.md
+AGENTS.md
