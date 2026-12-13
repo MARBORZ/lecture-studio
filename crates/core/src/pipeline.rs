@@ -7,7 +7,7 @@
 //!   audio      clean_speech.mp3 + time_map.json (or the recording's own timeline: no cutting / "original")
 //!   video      jump-cut or compressed video, or the original file kept as is
 //!   transcribe Whisper on the clean speech -> segments.json and the derived files
-//!   audit      the notes, by the chosen AI provider (registered by the AI layer: set_audit_writer)
+//!   audit      the notes, by the chosen AI provider (ai::audit, or Gemini from the video)
 //!   save       the lesson row
 
 use std::path::PathBuf;
@@ -79,27 +79,8 @@ impl<E: std::fmt::Display> From<E> for StepError {
     }
 }
 
-type StepResult = Result<(), StepError>;
+type StepResult<T = ()> = Result<T, StepError>;
 
-/// The AI layer's audit: (provider name, compact transcript, clean duration, timed, language, progress) -> markdown.
-pub type AuditWriter = dyn Fn(&AuditRequest, &dyn Fn(f64, &str)) -> Result<String, String> + Send + Sync;
-
-pub struct AuditRequest {
-    pub provider: String,
-    pub transcript: String,
-    pub duration: f64,
-    pub timed: bool,
-    pub language: String,
-    /// Gemini watches the video: the file to watch (an optimized copy is made by the writer).
-    pub video: Option<PathBuf>,
-    pub segments: Vec<Segment>,
-}
-
-static AUDIT_WRITER: OnceLock<Box<AuditWriter>> = OnceLock::new();
-
-pub fn set_audit_writer(f: Box<AuditWriter>) {
-    let _ = AUDIT_WRITER.set(f);
-}
 
 /// State shared by the steps of one job.
 pub struct JobContext {
@@ -198,11 +179,10 @@ impl JobContext {
         remove_file(&self.raw_wav);
         remove_file(&self.playback_wav);
         remove_dir(&self.work_dir);
-        if self.is_uploaded {
-            if let Some(p) = &self.media_path {
+        if self.is_uploaded
+            && let Some(p) = &self.media_path {
                 remove_file(p);
             }
-        }
     }
 }
 
@@ -425,7 +405,7 @@ fn transcribe_inner(ctx: &mut JobContext, progress: Progress) -> StepResult {
     let o = ctx.options.pipeline.clone();
     let s = store::get();
     if o.transcriber == Transcriber::Gemini {
-        return Err(StepError::Failed("Gemini transcription arrives with the AI layer (Rust port, phase 3)".into()));
+        return transcribe_gemini(ctx, progress);
     }
     let plan = compute::plan(s.compute.device, s.compute.cpu_threads, s.compute.quiet);
     let where_ = match plan.backend {
@@ -474,6 +454,43 @@ fn transcribe_inner(ctx: &mut JobContext, progress: Progress) -> StepResult {
     Ok(())
 }
 
+/// Phrases from Gemini: the clean audio goes to the cloud (a compact MP3, never the 16 kHz WAV).
+fn transcribe_gemini(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    let o = ctx.options.pipeline.clone();
+    let s = store::get();
+    let key = crate::settings::api_key(&s, crate::settings::Provider::Gemini);
+    if key.is_empty() {
+        return Err(StepError::Failed(tr!("ai.no_key", provider = "Gemini")));
+    }
+    let own_mp3 = ctx.lesson_dir.join(a::AUDIO);
+    let audio = if own_mp3.is_file() {
+        own_mp3
+    } else {
+        let wav = ctx.speech_wav()?; // Eco: no MP3 of its own, the cloud gets a compact copy
+        std::fs::create_dir_all(&ctx.work_dir)?;
+        media::encode_mp3(&wav, &ctx.work_dir.join("speech.mp3"), "64k")?
+    };
+    progress(0.0, &tr!("step.transcribe_gemini", model = s.ai.gemini_model));
+    let gemini = crate::ai::providers::gemini::Gemini { key, model: s.ai.gemini_model.clone() };
+    let id = ctx.job_id.clone();
+    let raw = gemini
+        .transcribe(&audio, ctx.clean_duration, &ctx.work_dir.join("gemini"), &o.language, &o.custom_vocabulary, &|| jobs::cancel_requested(&id), &|f| {
+            progress(f, &tr!("step.transcribe_pct", pct = (f * 100.0) as i64))
+        })
+        .map_err(|e| match e {
+            crate::ai::AiError::Cancelled => StepError::Cancelled,
+            e => StepError::Failed(e.to_string()),
+        })?;
+    ctx.segments = transcripts::from_clean(&raw, &ctx.time_map);
+    transcripts::write_all(&ctx.lesson_dir, &ctx.segments)?;
+    ctx.speech_language = if o.language == "ru" || o.language == "en" {
+        o.language.clone()
+    } else {
+        transcripts::detect_language(&ctx.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "))
+    };
+    Ok(())
+}
+
 fn audit(ctx: &mut JobContext, progress: Progress, strict: bool) -> StepResult {
     let o = ctx.options.pipeline.clone();
     let provider = o.audit.provider().map(|p| p.as_str().to_string()).unwrap_or_default();
@@ -489,34 +506,71 @@ fn audit(ctx: &mut JobContext, progress: Progress, strict: bool) -> StepResult {
         ctx.warn(format!("{label}: {e}"));
         Ok(())
     };
-    let Some(writer) = AUDIT_WRITER.get() else {
-        return fail(ctx, "the AI layer is not part of this build yet (Rust port, phase 3)".into(), tr!("step.audit_failed"));
+    let Some(p) = o.audit.provider() else { return Ok(()) };
+    if !crate::ai::configured(p) {
+        return fail(ctx, crate::ai::not_configured(p), tr!("step.audit_no_key"));
+    }
+    let timed = o.audit_mode == AuditMode::SrtTimecodes;
+    let chat = match crate::ai::get(p, None) {
+        Ok(c) => c,
+        Err(e) => return fail(ctx, e, tr!("step.audit_no_key")),
     };
-    let video = (o.audit_source == AuditSource::Video).then(|| {
-        let own = ctx.lesson_dir.join(a::VIDEO);
-        if own.is_file() { own } else { LessonFiles::original_of(&ctx.lesson_dir, &ctx.original_file) }
-    });
-    if video.is_none() && ctx.segments.is_empty() {
+    let id = ctx.job_id.clone();
+    let cancelled = move || jobs::cancel_requested(&id);
+    if o.audit_source == AuditSource::Video {
+        match audit_from_video(ctx, p, timed, progress, &cancelled, &language) {
+            Ok(md) => {
+                write_text(&ctx.lesson_dir.join(a::AUDIT), &md)?;
+                return Ok(());
+            }
+            Err(StepError::Cancelled) => return Err(StepError::Cancelled),
+            Err(StepError::Failed(e)) if strict || ctx.segments.is_empty() => return fail(ctx, e, tr!("step.audit_video_failed")),
+            Err(StepError::Failed(e)) => ctx.warn(tr!("step.audit_video_fallback", error = e)),
+        }
+    }
+    if ctx.segments.is_empty() {
         ctx.warn(tr!("step.audit_empty_transcript"));
         return Ok(());
     }
-    let req = AuditRequest {
-        provider,
-        transcript: transcripts::compact(&ctx.segments),
-        duration: ctx.clean_duration,
-        timed: o.audit_mode == AuditMode::SrtTimecodes,
-        language,
-        video,
-        segments: ctx.segments.clone(),
-    };
-    match writer(&req, progress) {
+    progress(0.0, &tr!("step.audit", provider = provider, model = chat.model()));
+    let duration = (ctx.clean_duration > 0.0).then_some(ctx.clean_duration);
+    match crate::ai::audit::write(chat.as_ref(), &transcripts::compact(&ctx.segments), duration, timed, progress, &cancelled, &language) {
         Ok(md) => {
             write_text(&ctx.lesson_dir.join(a::AUDIT), &md)?;
             Ok(())
         }
+        Err(crate::ai::AiError::Cancelled) => Err(StepError::Cancelled),
         Err(_) if ctx.cancelled() => Err(StepError::Cancelled),
-        Err(e) => fail(ctx, e, tr!("step.audit_failed")),
+        Err(e) => fail(ctx, e.to_string(), tr!("step.audit_failed")),
     }
+}
+
+/// Gemini watches an optimized copy (rule 3) of the lesson's own video (already on the clean timeline), else of the
+/// original recording, with the transcript of each part when there is one.
+fn audit_from_video(ctx: &mut JobContext, p: crate::settings::Provider, timed: bool, progress: Progress, cancelled: &dyn Fn() -> bool, language: &str) -> StepResult<String> {
+    if !crate::ai::info(p).can_watch_video {
+        return Err(StepError::Failed(tr!("step.no_video_audit", provider = p.as_str())));
+    }
+    let own = ctx.lesson_dir.join(a::VIDEO);
+    let source = if own.is_file() {
+        Some(own)
+    } else if ctx.original_kind == OriginalKind::Video && !ctx.original_file.is_empty() {
+        Some(LessonFiles::original_of(&ctx.lesson_dir, &ctx.original_file)).filter(|p| p.is_file())
+    } else {
+        None
+    };
+    let source = source.ok_or_else(|| StepError::Failed(tr!("step.no_video_file")))?;
+    progress(0.0, &tr!("step.video_proxy"));
+    std::fs::create_dir_all(&ctx.work_dir)?;
+    let proxy = media::analysis_proxy(&source, &ctx.work_dir.join("analysis.mp4"))?;
+    let s = store::get();
+    let gemini = crate::ai::providers::gemini::Gemini { key: crate::settings::api_key(&s, p), model: s.ai.gemini_model.clone() };
+    let segments = ctx.segments.clone();
+    let between = move |a: f64, b: f64| transcripts::compact(&segments.iter().filter(|s| a <= s.clean_start && s.clean_start < b).cloned().collect::<Vec<_>>());
+    gemini.audit_from_video(&proxy, ctx.clean_duration, timed, &between, progress, cancelled, language).map_err(|e| match e {
+        crate::ai::AiError::Cancelled => StepError::Cancelled,
+        e => StepError::Failed(e.to_string()),
+    })
 }
 
 fn save(ctx: &mut JobContext, progress: Progress) -> StepResult {
@@ -584,14 +638,13 @@ fn run(steps: &[StepKind], ctx: &mut JobContext) -> StepResult {
         let step = planned[i];
         let partner = planned.get(i + 1).copied().filter(|n| step.together().is_some() && n.together() == step.together());
         let both_enabled = partner.is_some_and(|p| step.enabled(ctx) && p.enabled(ctx));
-        if let (Some(next), true) = (partner, both_enabled) {
-            if step.may_overlap(ctx) && next.may_overlap(ctx) {
+        if let (Some(next), true) = (partner, both_enabled)
+            && step.may_overlap(ctx) && next.may_overlap(ctx) {
                 together(step, next, ctx, done, total)?;
                 done += step.weight() + next.weight();
                 i += 2;
                 continue;
             }
-        }
         if step.enabled(ctx) {
             let id = ctx.job_id.clone();
             let (start, w, stage) = (done, step.weight(), step.stage());
@@ -652,7 +705,7 @@ fn together(video_step: StepKind, other: StepKind, ctx: &mut JobContext, start: 
     ctx.original_file = vctx.original_file.clone();
     ctx.original_kind = vctx.original_kind;
     ctx.is_uploaded = vctx.is_uploaded;
-    ctx.warnings.extend(vctx.warnings.drain(..));
+    ctx.warnings.append(&mut vctx.warnings);
     // a cancel first, then any failure
     for r in [&video_result, &other_result] {
         if matches!(r, Err(StepError::Cancelled)) {

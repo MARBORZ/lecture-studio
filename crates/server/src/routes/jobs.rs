@@ -129,9 +129,11 @@ async fn start(Json(req): Json<StartJob>) -> ApiResult<Json<Job>> {
         };
         // refuse at once (no job, no queue) what the pipeline would fail on
         media::check_input(&media_path).map_err(|e| ApiError::bad(e.to_string()))?;
-        pipeline::start_processing(options, media_path, uploaded)
-            .map(Json)
-            .map_err(|e| ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, e))
+        let job = pipeline::start_processing(options, media_path.clone(), uploaded).map_err(|e| ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, e))?;
+        if !uploaded {
+            ls_core::videos::mark_used(&media_path); // a file from the Videos tab is now taken
+        }
+        Ok(Json(job))
     })
     .await
 }

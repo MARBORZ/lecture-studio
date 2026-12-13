@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::{Json, Path, Query};
 use axum::http::Request;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use ls_core::models::{Lesson, LessonFull, LessonPatch};
 use ls_core::storage::{LessonFiles, Lessons, Projects, artifacts};
 use ls_core::tr;
@@ -20,7 +20,11 @@ pub fn router() -> Router {
         .route("/api/lessons/{id}", get(full).patch(update).delete(delete))
         .route("/api/lessons/{id}/media/{kind}", get(media))
         .route("/api/lessons/{id}/files/{kind}", get(download))
-        .route("/api/lessons/{id}/transcribe", axum::routing::post(transcribe))
+        .route("/api/lessons/{id}/transcribe", post(transcribe))
+        .route("/api/lessons/{id}/export", post(export))
+        .route("/api/lessons/{id}/audit", post(audit))
+        .route("/api/lessons/{id}/drop-video", post(drop_video))
+        .route("/api/lessons/{id}/relink", post(relink))
 }
 
 #[derive(Deserialize, Default)]
@@ -123,6 +127,122 @@ async fn transcribe(Path(id): Path<String>, Json(req): Json<TranscribeRequest>) 
         defaults["project_id"] = json!(l.project_id);
         let options = ls_core::pipeline::JobOptions::from_value(defaults);
         ls_core::pipeline::start_transcription(l, options).map(Json).map_err(|e| ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, e))
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct ExportRequest {
+    target_dir: Option<String>,
+    title: Option<String>,
+}
+
+async fn export(Path(id): Path<String>, body: Option<Json<ExportRequest>>) -> ApiResult<Json<Value>> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    blocking(move || ls_core::export::export_lesson(&id, req.target_dir.as_deref(), req.title.as_deref()).map(Json).map_err(ApiError::bad)).await
+}
+
+#[derive(Deserialize)]
+struct AuditRequest {
+    provider: Option<String>,
+    #[serde(default = "srt")]
+    audit_mode: String,
+    #[serde(default = "transcript")]
+    source: String,
+    #[serde(default = "interface")]
+    language: String,
+}
+
+fn srt() -> String {
+    "srt_timecodes".into()
+}
+fn transcript() -> String {
+    "transcript".into()
+}
+fn interface() -> String {
+    "interface".into()
+}
+
+/// Write the audit again (another provider, mode, language, or from the video with Gemini).
+async fn audit(Path(id): Path<String>, Json(req): Json<AuditRequest>) -> ApiResult<Json<ls_core::jobs::Job>> {
+    blocking(move || {
+        let l = lesson(&id)?;
+        let provider = match req.provider.filter(|p| !p.is_empty()) {
+            Some(p) => ls_core::ai::parse_provider(&p).map_err(ApiError::bad)?,
+            None => ls_core::settings::store::get().ai.assistant_provider,
+        };
+        if req.source == "video" {
+            if provider != ls_core::settings::Provider::Gemini {
+                return Err(ApiError::bad(tr!("audit.video_gemini_only")));
+            }
+            if LessonFiles::media(&l, true).is_none() {
+                return Err(ApiError::bad(tr!("lesson.no_video")));
+            }
+        } else if !l.has_transcription {
+            return Err(ApiError::bad(tr!("lesson.no_transcript")));
+        }
+        if !ls_core::ai::configured(provider) {
+            return Err(ApiError::bad(ls_core::ai::not_configured(provider)));
+        }
+        let options = ls_core::pipeline::JobOptions::from_value(json!({
+            "audit": provider.as_str(), "audit_mode": req.audit_mode, "audit_source": req.source, "video": "clean",
+            "output_language": req.language, "project_id": l.project_id,
+        }));
+        ls_core::pipeline::start_audit(l, options).map(Json).map_err(|e| ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, e))
+    })
+    .await
+}
+
+/// Keep the sound, free the space: the lesson becomes an audio lesson (same timeline, transcript and audit). A file
+/// of the user's own (Eco, an absolute path) is never deleted: the lesson just stops showing its picture.
+async fn drop_video(Path(id): Path<String>) -> ApiResult<Json<Lesson>> {
+    blocking(move || {
+        let mut l = lesson(&id)?;
+        let folder = LessonFiles::dir(&l.job_id);
+        let _ = std::fs::remove_file(folder.join(artifacts::VIDEO));
+        if l.original_kind == ls_core::models::OriginalKind::Video {
+            if std::path::Path::new(&l.original_file).is_absolute() {
+                l.original_kind = ls_core::models::OriginalKind::Audio;
+            } else {
+                if let Some(original) = LessonFiles::original(&l).filter(|p| p.is_file()) {
+                    if !folder.join(artifacts::AUDIO).is_file() {
+                        ls_core::media::encode_mp3(&original, &folder.join(artifacts::AUDIO), "128k").map_err(|e| ApiError::bad(e.to_string()))?;
+                    }
+                    let _ = std::fs::remove_file(original);
+                }
+                l.original_file = String::new();
+                l.original_kind = ls_core::models::OriginalKind::None;
+            }
+        }
+        Ok(Json(Lessons::save(&l)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RelinkRequest {
+    path: String,
+}
+
+/// Eco: the original was moved or renamed. The file must be the same recording (same length), so timecodes,
+/// transcript and audit stay right.
+async fn relink(Path(id): Path<String>, Json(req): Json<RelinkRequest>) -> ApiResult<Json<Lesson>> {
+    blocking(move || {
+        let mut l = lesson(&id)?;
+        if l.original_file.is_empty() || !std::path::Path::new(&l.original_file).is_absolute() {
+            return Err(ApiError::bad(tr!("lesson.not_linked")));
+        }
+        let path = std::path::PathBuf::from(ls_core::settings::expand(&req.path));
+        if !path.is_file() {
+            return Err(ApiError::bad(tr!("file.not_found_path", path = path.display())));
+        }
+        let duration = ls_core::media::check_input(&path).map_err(|e| ApiError::bad(e.to_string()))?;
+        let expected = l.orig_duration_sec;
+        if expected > 0.0 && (duration - expected).abs() > (expected * 0.01).max(2.0) {
+            return Err(ApiError::bad(tr!("lesson.other_recording", got = format!("{duration:.0}"), expected = format!("{expected:.0}"))));
+        }
+        l.original_file = path.canonicalize().unwrap_or(path).to_string_lossy().into_owned();
+        Ok(Json(Lessons::save(&l)?))
     })
     .await
 }

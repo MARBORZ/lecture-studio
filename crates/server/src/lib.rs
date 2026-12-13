@@ -14,7 +14,7 @@ use tower_http::services::{ServeDir, ServeFile};
 pub fn router(ui_dir: PathBuf) -> Router {
     let index = ui_dir.join("index.html");
     // Any path the API does not know is the single-page app (react-router decides).
-    let ui = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index));
+    let ui = ServeDir::new(&ui_dir).fallback(ServeFile::new(index));
     Router::new()
         .route("/api/health", get(health))
         .merge(routes::settings::router())
@@ -23,7 +23,15 @@ pub fn router(ui_dir: PathBuf) -> Router {
         .merge(routes::diary::router())
         .merge(routes::jobs::router())
         .merge(routes::system::router())
+        .merge(routes::assistant::router())
+        .merge(routes::videos::router())
+        // an /api path no route knows is a JSON 404 (never the app's page, never a 405 from the file server)
+        .nest_service("/api", axum::routing::any(api_not_found))
         .fallback_service(ui)
+}
+
+async fn api_not_found(method: axum::http::Method, axum::extract::OriginalUri(uri): axum::extract::OriginalUri) -> error::ApiError {
+    error::ApiError::not_found(format!("Not found: {method} {}", uri.path()))
 }
 
 async fn health() -> Json<Value> {

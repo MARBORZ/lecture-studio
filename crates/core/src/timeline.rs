@@ -69,11 +69,10 @@ pub fn frame_snap(spans: &[Span], fps: Option<f64>, duration: Option<f64>) -> Ve
         if let Some(d) = duration {
             e2 = e2.min(d);
         }
-        if let Some(last) = out.last() {
-            if s2 < last.1 {
+        if let Some(last) = out.last()
+            && s2 < last.1 {
                 s2 = last.1;
             }
-        }
         if e2 - s2 >= frame {
             out.push((s2, e2));
         }

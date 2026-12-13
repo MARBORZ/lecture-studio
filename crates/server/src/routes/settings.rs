@@ -1,7 +1,9 @@
 //! /api/settings: the view the UI reads (keys only as hints), patches, hotkey checks, the data folder.
 
 use axum::extract::Json;
-use axum::routing::{get, post};
+use axum::extract::Path;
+use axum::routing::{get, post, put};
+use ls_core::ai;
 use axum::Router;
 use ls_core::claude;
 use ls_core::config;
@@ -19,6 +21,12 @@ pub fn router() -> Router {
         .route("/api/settings/hotkeys/check", post(check_hotkey))
         .route("/api/settings/check-path", post(check_path))
         .route("/api/settings/data-dir", post(change_data_dir))
+        .route("/api/settings/compute", get(compute))
+        .route("/api/settings/providers", get(providers))
+        .route("/api/settings/prompts", get(prompts))
+        .route("/api/settings/prompts/{key}", put(save_prompt).delete(reset_prompt))
+        .route("/api/settings/test-key", post(test_key))
+        .route("/api/settings/local/check", post(check_local))
 }
 
 fn key_status(s: &AppSettings, p: Provider) -> Value {
@@ -78,6 +86,10 @@ fn hotkey_detail(p: &hotkeys::Problem) -> Value {
 async fn patch_settings(Json(patch): Json<SettingsPatch>) -> ApiResult<Json<Value>> {
     blocking(move || {
         patch.validate().map_err(ApiError::unprocessable)?;
+        if let Some(tokens) = patch.ai.as_ref().and_then(|a| a.context_tokens.as_ref()) {
+            let values = serde_json::to_value(tokens).unwrap();
+            ai::check_context_tokens(values.as_object().unwrap()).map_err(ApiError::unprocessable)?;
+        }
         let next = patch.apply(store::get()).map_err(|p| ApiError::unprocessable(hotkey_detail(&p)))?;
         store::save(next)?;
         Ok(Json(view()))
@@ -186,4 +198,80 @@ fn copy_tree(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<(
     } else {
         std::fs::copy(src, dest).map(|_| ())
     }
+}
+
+/// What local transcription runs on now and why.
+async fn compute() -> Json<Value> {
+    let c = store::get().compute;
+    let plan = ls_core::compute::plan(c.device, c.cpu_threads, c.quiet);
+    let gpu = ls_core::compute::gpu();
+    Json(json!({
+        "preference": c.device, "backend": plan.backend, "gpu_name": gpu.as_ref().map(|g| g.1.clone()).unwrap_or_default(),
+        "gpu_available": gpu.is_some(), "reason": plan.reason, "failure": ls_core::compute::failure(), "threads": plan.threads,
+        "cores": ls_core::compute::cores(), "logical_cores": ls_core::compute::logical_cores(),
+    }))
+}
+
+async fn providers() -> ApiResult<Json<Value>> {
+    blocking(|| Ok(Json(ai::providers_view()))).await
+}
+
+async fn prompts() -> Json<Value> {
+    Json(ai::prompts::view())
+}
+
+#[derive(Deserialize)]
+struct PromptUpdate {
+    value: String,
+}
+
+async fn save_prompt(Path(key): Path<String>, Json(req): Json<PromptUpdate>) -> ApiResult<Json<Value>> {
+    if !ai::prompts::is_block(&key) {
+        return Err(ApiError::not_found(tr!("settings.unknown_prompt")));
+    }
+    let same = req.value.trim() == ai::prompts::default_of(&key).trim();
+    ai::prompts::set(&key, if same { None } else { Some(req.value) })?;
+    Ok(Json(ai::prompts::view()))
+}
+
+async fn reset_prompt(Path(key): Path<String>) -> ApiResult<Json<Value>> {
+    if !ai::prompts::is_block(&key) {
+        return Err(ApiError::not_found(tr!("settings.unknown_prompt")));
+    }
+    ai::prompts::set(&key, None)?;
+    Ok(Json(ai::prompts::view()))
+}
+
+#[derive(Deserialize)]
+struct KeyTest {
+    provider: String,
+}
+
+/// One tiny completion to prove the key and model work.
+async fn test_key(Json(req): Json<KeyTest>) -> ApiResult<Json<Value>> {
+    blocking(move || {
+        let p = ai::parse_provider(&req.provider).map_err(ApiError::bad)?;
+        let model = store::get().ai.model(p).to_string();
+        let result = ai::get(p, None).and_then(|c| c.generate_text("Reply with one word: ok", "").map(|_| c.model().to_string()).map_err(|e| e.to_string()));
+        Ok(Json(match result {
+            Ok(model) => json!({ "ok": true, "model": model, "error": null }),
+            Err(e) => json!({ "ok": false, "model": model, "error": e.chars().take(300).collect::<String>() }),
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LocalCheck {
+    #[serde(default)]
+    base_url: String,
+}
+
+/// Is a local model server (Ollama, LM Studio) answering at this address, and which models does it have.
+async fn check_local(Json(req): Json<LocalCheck>) -> ApiResult<Json<Value>> {
+    blocking(move || {
+        let url = if req.base_url.trim().is_empty() { store::get().ai.local_base_url } else { req.base_url };
+        Ok(Json(ai::providers::local::inspect(&url)))
+    })
+    .await
 }

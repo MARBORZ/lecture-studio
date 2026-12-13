@@ -44,11 +44,10 @@ pub fn unload() {
 fn context(model: &Path, gpu: bool) -> Result<Arc<WhisperContext>, Error> {
     let key = model.to_string_lossy().into_owned();
     let mut slot = MODEL.lock().unwrap();
-    if let Some((k, g, ctx)) = slot.as_ref() {
-        if *k == key && *g == gpu {
+    if let Some((k, g, ctx)) = slot.as_ref()
+        && *k == key && *g == gpu {
             return Ok(ctx.clone());
         }
-    }
     let mut params = WhisperContextParameters::default();
     params.use_gpu(gpu);
     params.flash_attn(gpu); // ~11% faster on Metal, same text

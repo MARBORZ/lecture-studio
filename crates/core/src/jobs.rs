@@ -237,11 +237,13 @@ pub fn busy_reasons() -> Vec<Value> {
         .iter()
         .map(|j| serde_json::json!({ "kind": "job", "label": format!("{}: {}", j.title, serde_json::to_value(j.stage).unwrap().as_str().unwrap_or("")), "progress": j.progress }))
         .collect();
-    if UPLOADS.load(Ordering::SeqCst) > 0 {
-        out.push(serde_json::json!({ "kind": "upload", "label": tr!("busy.upload"), "progress": null }));
+    let uploads = UPLOADS.load(Ordering::SeqCst);
+    if uploads > 0 {
+        out.push(serde_json::json!({ "kind": "upload", "label": tr!("busy.uploads", n = uploads), "progress": null }));
     }
-    if EXPORTS.load(Ordering::SeqCst) > 0 {
-        out.push(serde_json::json!({ "kind": "export", "label": tr!("busy.export"), "progress": null }));
+    let exports = EXPORTS.load(Ordering::SeqCst);
+    if exports > 0 {
+        out.push(serde_json::json!({ "kind": "export", "label": tr!("busy.exports", n = exports), "progress": null }));
     }
     out
 }

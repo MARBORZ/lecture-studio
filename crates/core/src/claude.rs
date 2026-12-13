@@ -26,11 +26,10 @@ static STATUS: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 /// `claude` is installed and says it is signed in. Cached for 30 seconds; never fails.
 pub fn signed_in() -> bool {
     let mut cache = STATUS.lock().unwrap();
-    if let Some((at, ok)) = *cache {
-        if at.elapsed() < STATUS_TTL {
+    if let Some((at, ok)) = *cache
+        && at.elapsed() < STATUS_TTL {
             return ok;
         }
-    }
     let ok = ask_status();
     *cache = Some((Instant::now(), ok));
     ok

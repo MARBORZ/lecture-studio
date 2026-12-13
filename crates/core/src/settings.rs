@@ -195,8 +195,8 @@ impl Default for PipelineDefaults {
 impl PipelineDefaults {
     /// From JSON that may be a settings file of 1.x before 1.4 (one "mode" for transcription and audit, video on/off).
     pub fn from_value(mut v: Value) -> Self {
-        if let Value::Object(map) = &mut v {
-            if map.contains_key("mode") || map.contains_key("clean_video") || map.contains_key("generate_audit") {
+        if let Value::Object(map) = &mut v
+            && (map.contains_key("mode") || map.contains_key("clean_video") || map.contains_key("generate_audit")) {
                 let mode = map.remove("mode").and_then(|m| m.as_str().map(String::from)).unwrap_or_else(|| "deepseek".into());
                 let generate = map.remove("generate_audit").and_then(|g| g.as_bool()).unwrap_or(true);
                 let clean = map.remove("clean_video").and_then(|c| c.as_bool()).unwrap_or(true);
@@ -210,7 +210,6 @@ impl PipelineDefaults {
                 map.entry("audit").or_insert(audit.into());
                 map.entry("video").or_insert(if clean { "clean" } else { "none" }.into());
             }
-        }
         let mut p: Self = serde_json::from_value(v).unwrap_or_default();
         p.normalize();
         p
