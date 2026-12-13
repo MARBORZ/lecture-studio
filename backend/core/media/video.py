@@ -13,9 +13,20 @@ x264 and gave 6-9x larger files at the same SSIM on screen recordings.
 
 import logging
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Literal
 
-from backend.core.media.base import BaseMediaProcessor, PathLike, ffprobe_json, has_encoder, probe_duration, run_ffmpeg, savings_percent
+from backend.core.media.base import (
+    BaseMediaProcessor,
+    PathLike,
+    Span,
+    ffprobe_json,
+    filter_script_option,
+    has_encoder,
+    probe_duration,
+    run_ffmpeg,
+    savings_percent,
+)
 from backend.i18n import tr
 from backend.utils.fs import file_size_mb
 
@@ -82,14 +93,31 @@ def make_analysis_proxy(src: PathLike, dst: PathLike) -> PathLike:
 Encoder = Literal["x264", "nvenc"]
 
 
+def select_expr(spans: Sequence[Span]) -> str:
+    """"Inside any span" as one FFmpeg expression: half-open intervals (a frame on a boundary belongs to one span),
+    summed as a balanced tree — FFmpeg's expression parser fails on a flat chain of hundreds of terms."""
+    terms = [f"gte(t\\,{a:.6f})*lt(t\\,{b:.6f})" for a, b in spans]
+
+    def tree(t: list[str]) -> str:
+        if not t:
+            return "0"
+        if len(t) == 1:
+            return t[0]
+        mid = len(t) // 2
+        return f"({tree(t[:mid])}+{tree(t[mid:])})"
+
+    return tree(terms)
+
+
 def pick_encoder(gpu_backend: str) -> Encoder:
     """NVENC when the compute plan runs on CUDA and this FFmpeg has it; x264 otherwise."""
     return "nvenc" if gpu_backend == "cuda" and has_encoder("h264_nvenc") else "x264"
 
 
 class VideoProcessor(BaseMediaProcessor):
-    def __init__(self, crf: int = 26, resolution: str = "1080p", preset: str = "fast", encoder: Encoder = "x264", threads: int = 0):
+    def __init__(self, crf: int = 26, resolution: str = "1080p", preset: str = "fast", encoder: Encoder = "x264", threads: int = 0, fps: float | None = None):
         self.crf = crf
+        self.fps = fps  # the input's frame rate (the spans are snapped to it); None = keep the timestamps
         self.threads = threads  # x264 threads; 0 = FFmpeg decides (every core)
         self.resolution = resolution
         self.preset = preset
@@ -125,20 +153,24 @@ class VideoProcessor(BaseMediaProcessor):
             cmd = ["ffmpeg", "-y", "-i", str(input_path)] + (["-vf", scale] if scale else []) + self._encode_args(encoder) + [str(output_path)]
             run_ffmpeg(cmd, "video compression")
         else:
-            parts, concat = [], []
-            for i, (s, e) in enumerate(valid):
-                fade = min(0.005, (e - s) / 4)
-                parts.append(f"[0:v]trim=start={s:.6f}:end={e:.6f},setpts=PTS-STARTPTS[v{i}]")
-                parts.append(
-                    f"[0:a]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS,"
-                    f"afade=t=in:d={fade:.3f},afade=t=out:st={max(0.0, e - s - fade):.6f}:d={fade:.3f}[a{i}]"
-                )
-                concat.append(f"[v{i}][a{i}]")
-            graph = "; ".join(parts) + "; " + "".join(concat) + f"concat=n={len(valid)}:v=1:a=1[catv][cata]"
-            graph += f"; [catv]{scale or 'null'}[outv]; [cata]aformat=channel_layouts=mono|stereo[outa]"
-            cmd = ["ffmpeg", "-y", "-i", str(input_path), "-filter_complex", graph, "-map", "[outv]", "-map", "[outa]"]
+            # One pass: keep the frames and samples inside the spans. A trim branch per span (the old way) pushed every
+            # frame through hundreds of branches on one thread: a 1 h lecture with 600 spans took hours, this takes about
+            # a minute. fps first makes the frame rate constant, so N/FRAME_RATE is the true time of a kept frame.
+            keep = select_expr(valid)
+            fps = f"fps={self.fps:.6f}," if self.fps and self.fps > 0 else ""
+            graph = (
+                f"[0:v]{fps}select={keep},setpts=N/FRAME_RATE/TB,{scale or 'null'}[outv];\n"
+                f"[0:a]aselect={keep},asetpts=N/SR/TB,aformat=channel_layouts=mono|stereo[outa]"
+            )
+            # In a file, not on the command line: hundreds of spans exceed Windows' 32 767-character limit.
+            script = Path(output_path).with_suffix(".graph.txt")
+            script.write_text(graph, encoding="utf-8")
+            cmd = ["ffmpeg", "-y", "-i", str(input_path), filter_script_option(), str(script), "-map", "[outv]", "-map", "[outa]"]
             logger.info("Jump-cut: %d spans, %s quality %s, %s", len(valid), encoder, self.crf, self.resolution)
-            run_ffmpeg(cmd + self._encode_args(encoder) + [str(output_path)], "video jump-cut")
+            try:
+                run_ffmpeg(cmd + self._encode_args(encoder) + [str(output_path)], "video jump-cut")
+            finally:
+                script.unlink(missing_ok=True)
 
         orig_mb, clean_mb = file_size_mb(input_path), file_size_mb(output_path)
         return {

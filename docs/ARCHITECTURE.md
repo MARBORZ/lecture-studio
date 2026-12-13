@@ -37,7 +37,7 @@ and a video; no transcript → audit from video or none) and translates pre-1.4 
 | ExtractAudioStep | extract | 16 kHz mono WAV; ffprobe reads the video FPS |
 | DetectSpeechStep | vad | only with `cut_silence`: Silero VAD → speech spans, **boundaries snapped to video frames** |
 | BuildCleanAudioStep | audio | spans (or the whole file) with 5 ms micro-fades → MP3, `time_map.json`; with an original video no MP3, an identity `time_map` |
-| BuildVideoStep | video | `clean`: the same spans → `trim/atrim` + `concat`; `compressed`: the whole video; both H.264 (x264 / NVENC), `+faststart`. `original`: nothing encoded — a path stays where it is (Eco), an upload moves into the lesson (`Lesson.original_file`) |
+| BuildVideoStep | video | `clean`: the same spans, one pass — `fps` (constant rate) → `select`/`aselect` over half-open intervals (a balanced expression tree), the graph in a file (`-/filter_complex`; Windows' command line is too short for long lectures); `compressed`: the whole video; both H.264 (x264 / NVENC), `+faststart`. `original`: nothing encoded — a path stays where it is (Eco), an upload moves into the lesson (`Lesson.original_file`) |
 | TranscribeStep | transcribe | Whisper (local) or Gemini (audio to the cloud) → `segments.json`; audio from `JobContext.speech_audio()` |
 | GenerateAuditStep | audit | DeepSeek/Gemini/ChatGPT/Claude/the local model from the `[MM:SS]` transcript, or Gemini from the video (an optimized proxy + the transcript of each part; parts of 45 min as offsets in one upload); a failed video audit falls back to the transcript; during processing an AI failure is only a warning |
 | SaveLessonStep | save | store the lesson (with `cut_silence`, `original_file`, `original_kind`), optional export |

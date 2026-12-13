@@ -48,7 +48,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 160
 target-version = "py312"
-extend-exclude = ["frontend", "workspace"]
+extend-exclude = ["frontend", "workspace", "target"]
 
 [tool.ruff.lint]
 # errors, pyflakes, warnings, import order, likely bugs, modern syntax

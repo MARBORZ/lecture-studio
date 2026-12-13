@@ -4,6 +4,7 @@ Shared FFmpeg plumbing and the BaseMediaProcessor contract.
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,22 @@ def has_encoder(name: str) -> bool:
         return False
     proc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return any(line.split()[1:2] == [name] for line in proc.stdout.splitlines() if line.strip())
+
+
+@lru_cache(maxsize=1)
+def ffmpeg_major() -> int:
+    """FFmpeg's major version (0 when unknown)."""
+    if not ffmpeg_available():
+        return 0
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    m = re.search(r"version n?(\d+)\.", out)
+    return int(m.group(1)) if m else 0
+
+
+def filter_script_option() -> str:
+    """How to give FFmpeg a filtergraph in a file: "-/filter_complex <file>" since 7.0 (where -filter_complex_script
+    was deprecated; FFmpeg 9 removed it), "-filter_complex_script <file>" before."""
+    return "-/filter_complex" if ffmpeg_major() >= 7 else "-filter_complex_script"
 
 
 def verify_ffmpeg() -> None:
