@@ -176,6 +176,10 @@ impl JobContext {
     }
 
     fn cleanup(&self) {
+        // a new lesson that was never saved (cancelled, failed) leaves no half-made folder behind
+        if self.lesson.is_none() {
+            remove_dir(&self.lesson_dir);
+        }
         remove_file(&self.raw_wav);
         remove_file(&self.playback_wav);
         remove_dir(&self.work_dir);
@@ -223,11 +227,6 @@ impl StepKind {
         }
     }
 
-    /// Neighbours with the same key need nothing from each other: the runner may run them at once.
-    fn together(self) -> Option<&'static str> {
-        matches!(self, Self::Video | Self::Transcribe { .. }).then_some("media")
-    }
-
     /// Expected to run for these options (a video step for a file without video is skipped at run time).
     fn planned(self, o: &PipelineDefaults) -> bool {
         match self {
@@ -247,20 +246,40 @@ impl StepKind {
         }
     }
 
-    /// Next to the video encode only when recognition is not on the CPU (Gemini works in the cloud; a GPU leaves the
-    /// cores to FFmpeg). Whisper on the CPU and x264 would only slow each other down. Never in quiet mode.
-    fn may_overlap(self, ctx: &JobContext) -> bool {
-        let c = store::get().compute;
-        if c.quiet {
+    /// May run on a second thread next to the video encode (after the steps before it on that thread). Recognition
+    /// only when it is not on the CPU (Gemini works in the cloud; a GPU leaves the cores to FFmpeg: Whisper on the
+    /// CPU and x264 would only slow each other down). The audit only from the transcript (an audit from video watches
+    /// the finished clean video). Never in quiet mode.
+    fn beside_video(self, o: &PipelineDefaults) -> bool {
+        if store::get().compute.quiet {
             return false;
         }
         match self {
-            Self::Transcribe { .. } => {
-                ctx.options.pipeline.transcriber == Transcriber::Gemini || compute::plan(c.device, c.cpu_threads, c.quiet).backend != Backend::Cpu
-            }
-            _ => true,
+            Self::Transcribe { .. } => transcribe_beside_video(o),
+            Self::Audit { .. } => o.audit_source == AuditSource::Transcript,
+            _ => false,
         }
     }
+}
+
+fn transcribe_beside_video(o: &PipelineDefaults) -> bool {
+    let c = store::get().compute;
+    !c.quiet && (o.transcriber == Transcriber::Gemini || compute::plan(c.device, c.cpu_threads, c.quiet).backend != Backend::Cpu)
+}
+
+/// The steps a job runs, in order. When recognition cannot run next to the video encode but the audit can, the
+/// transcript comes first, so that the audit (network, not CPU) runs while the video is encoded.
+fn order(steps: &[StepKind], o: &PipelineDefaults) -> Vec<StepKind> {
+    let mut v: Vec<StepKind> = steps.iter().copied().filter(|s| s.planned(o)).collect();
+    let at = |v: &[StepKind], k: fn(&StepKind) -> bool| v.iter().position(k);
+    if let (Some(vi), Some(ti), Some(_)) = (at(&v, |s| *s == StepKind::Video), at(&v, |s| matches!(s, StepKind::Transcribe { .. })), at(&v, |s| matches!(s, StepKind::Audit { .. })))
+        && ti == vi + 1
+        && !transcribe_beside_video(o)
+        && (StepKind::Audit { strict: false }).beside_video(o)
+    {
+        v.swap(vi, ti);
+    }
+    v
 }
 
 pub const PROCESS: [StepKind; 7] =
@@ -350,7 +369,26 @@ fn video(ctx: &mut JobContext, progress: Progress) -> StepResult {
     let spans = if o.cut_silence { ctx.spans.clone() } else { Vec::new() }; // [] = the whole video, nothing cut
     let input = ctx.media_path.clone().unwrap();
     let job = media::VideoJob { crf: o.video_crf, resolution: o.video_resolution, encoder, threads: if plan.quiet { plan.threads } else { 0 }, fps: ctx.fps };
-    match job.process(&input, &ctx.lesson_dir.join(a::VIDEO), &spans, &ctx.work_dir) {
+    // the encode on a thread of its own: FFmpeg reports how much is written, this one shows it (and a cancel kills it)
+    let line = tr!("step.video_progress", what = what, encoder = label, crf = o.video_crf, resolution = resolution.as_str().unwrap_or(""));
+    let cell = Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits()));
+    let expected = if spans.is_empty() { ctx.orig_duration } else { ctx.clean_duration };
+    let id = ctx.job_id.clone();
+    let watch = media::Watch { cancelled: Arc::new(move || jobs::cancel_requested(&id)), progress: Some((cell.clone(), expected)) };
+    let (output, work_dir) = (ctx.lesson_dir.join(a::VIDEO), ctx.work_dir.clone());
+    let outcome = std::thread::scope(|scope| {
+        let h = scope.spawn(|| media::watched(watch, || job.process(&input, &output, &spans, &work_dir)));
+        while !h.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            progress(media::fraction(&cell).min(0.99), &line);
+        }
+        h.join().unwrap()
+    });
+    if outcome.is_err() && ctx.cancelled() {
+        let _ = std::fs::remove_file(&output);
+        return Err(StepError::Cancelled);
+    }
+    match outcome {
         Ok(r) => {
             ctx.stats.has_video = true;
             ctx.stats.orig_video_size_mb = r.orig_size_mb;
@@ -601,6 +639,17 @@ fn save(ctx: &mut JobContext, progress: Progress) -> StepResult {
 }
 
 fn run_step(kind: StepKind, ctx: &mut JobContext, progress: Progress) -> StepResult {
+    // every FFmpeg a step starts is killed at once on a cancel
+    let id = ctx.job_id.clone();
+    let watch = media::Watch { cancelled: Arc::new(move || jobs::cancel_requested(&id)), progress: None };
+    let result = media::watched(watch, || run_step_inner(kind, ctx, progress));
+    match result {
+        Err(StepError::Failed(_)) if ctx.cancelled() => Err(StepError::Cancelled),
+        other => other,
+    }
+}
+
+fn run_step_inner(kind: StepKind, ctx: &mut JobContext, progress: Progress) -> StepResult {
     match kind {
         StepKind::Extract => extract(ctx, progress),
         StepKind::Vad => detect(ctx, progress),
@@ -615,7 +664,7 @@ fn run_step(kind: StepKind, ctx: &mut JobContext, progress: Progress) -> StepRes
 // ---------------------------------------------------------------- runner
 
 pub fn planned_stages(steps: &[StepKind], o: &PipelineDefaults) -> Vec<Stage> {
-    steps.iter().filter(|s| s.planned(o)).map(|s| s.stage()).collect()
+    order(steps, o).iter().map(|s| s.stage()).collect()
 }
 
 fn publish(id: &str, stage: Stage, start: f64, weighted: f64, total: f64, message: &str) {
@@ -629,22 +678,23 @@ fn publish(id: &str, stage: Stage, start: f64, weighted: f64, total: f64, messag
 }
 
 fn run(steps: &[StepKind], ctx: &mut JobContext) -> StepResult {
-    let planned: Vec<StepKind> = steps.iter().copied().filter(|s| s.planned(&ctx.options.pipeline)).collect();
+    let planned = order(steps, &ctx.options.pipeline);
     let total = planned.iter().map(|s| s.weight()).sum::<f64>().max(1.0);
     let mut done = 0.0;
     let mut i = 0;
     while i < planned.len() {
         ctx.check()?;
         let step = planned[i];
-        let partner = planned.get(i + 1).copied().filter(|n| step.together().is_some() && n.together() == step.together());
-        let both_enabled = partner.is_some_and(|p| step.enabled(ctx) && p.enabled(ctx));
-        if let (Some(next), true) = (partner, both_enabled)
-            && step.may_overlap(ctx) && next.may_overlap(ctx) {
-                together(step, next, ctx, done, total)?;
-                done += step.weight() + next.weight();
-                i += 2;
+        if step == StepKind::Video && step.enabled(ctx) {
+            // what follows and needs nothing from the video runs next to it, one step after another
+            let side: Vec<StepKind> = planned[i + 1..].iter().copied().take_while(|s| s.beside_video(&ctx.options.pipeline)).collect();
+            if !side.is_empty() {
+                together(step, &side, ctx, done, total)?;
+                done += step.weight() + side.iter().map(|s| s.weight()).sum::<f64>();
+                i += 1 + side.len();
                 continue;
             }
+        }
         if step.enabled(ctx) {
             let id = ctx.job_id.clone();
             let (start, w, stage) = (done, step.weight(), step.stage());
@@ -659,43 +709,68 @@ fn run(steps: &[StepKind], ctx: &mut JobContext) -> StepResult {
     Ok(())
 }
 
-/// The video encode and the transcription at once. The video works on a copy of what it needs and hands its results
-/// back; the job shows the first unfinished step as its stage and both lines in its message.
-fn together(video_step: StepKind, other: StepKind, ctx: &mut JobContext, start: f64, total: f64) -> StepResult {
-    tracing::info!("[{}] steps at once: video, transcribe", ctx.job_id);
+/// The video encode on one thread and the `side` steps (transcription, audit), one after another, on this one. The
+/// video works on a copy of what it needs and hands its results back; the job shows the first unfinished step as
+/// its stage and both lines in its message.
+fn together(video_step: StepKind, side: &[StepKind], ctx: &mut JobContext, start: f64, total: f64) -> StepResult {
+    tracing::info!("[{}] at once: video | {:?}", ctx.job_id, side.iter().map(|s| s.stage()).collect::<Vec<_>>());
     let id = ctx.job_id.clone();
-    let state = Arc::new(Mutex::new([(0.0f64, String::new()), (0.0f64, String::new())]));
-    let weights = [video_step.weight(), other.weight()];
-    let stages = [video_step.stage(), other.stage()];
+    // [video fraction, side fraction (of all side steps)], each with its line; the side's current stage
+    let state = Arc::new(Mutex::new(([(0.0f64, String::new()), (0.0f64, String::new())], side[0].stage())));
+    let side_weight: f64 = side.iter().map(|s| s.weight()).sum();
+    let weights = [video_step.weight(), side_weight];
     let show = {
         let state = state.clone();
         let id = id.clone();
         move || {
-            let s = state.lock().unwrap();
+            let (s, side_stage) = &*state.lock().unwrap();
             let running: Vec<usize> = (0..2).filter(|k| s[*k].0 < 1.0).collect();
             let message = running.iter().map(|k| s[*k].1.clone()).filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
-            let stage = stages[*running.first().unwrap_or(&0)];
+            let stage = if s[0].0 < 1.0 { video_step.stage() } else { *side_stage };
             publish(&id, stage, start, weights[0] * s[0].0 + weights[1] * s[1].0, total, &message);
         }
     };
-    let part = |k: usize| {
-        let state = state.clone();
-        let show = show.clone();
+    let video_progress = {
+        let (state, show) = (state.clone(), show.clone());
         move |f: f64, m: &str| {
-            state.lock().unwrap()[k] = (f.clamp(0.0, 0.999), m.to_string());
+            state.lock().unwrap().0[0] = (f.clamp(0.0, 0.999), m.to_string());
             show();
         }
     };
     // the video step reads only what earlier steps set; it gets its own context copy and its results are merged back
     let mut vctx = shallow_copy(ctx);
-    let (video_progress, other_progress) = (part(0), part(1));
     let (video_result, other_result) = std::thread::scope(|scope| {
-        let v = std::thread::Builder::new().stack_size(BIG_STACK).spawn_scoped(scope, || run_step(video_step, &mut vctx, &video_progress)).expect("video thread");
-        let o = run_step(other, ctx, &other_progress);
+        let v = std::thread::Builder::new().stack_size(BIG_STACK).spawn_scoped(scope, || {
+            let r = run_step(video_step, &mut vctx, &video_progress);
+            state.lock().unwrap().0[0].0 = 1.0; // finished: the stage moves on to the side step
+            show();
+            r
+        }).expect("video thread");
+        let mut before = 0.0;
+        let mut o: StepResult = Ok(());
+        for step in side {
+            if step.enabled(ctx) {
+                tracing::info!("[{}] step {:?} (beside the video)", ctx.job_id, step.stage());
+                state.lock().unwrap().1 = step.stage();
+                let (w, b) = (step.weight(), before);
+                let (st, sh) = (state.clone(), show.clone());
+                let progress = move |f: f64, m: &str| {
+                    st.lock().unwrap().0[1] = (((b + w * f.clamp(0.0, 1.0)) / side_weight).min(0.999), m.to_string());
+                    sh();
+                };
+                o = run_step(*step, ctx, &progress);
+                if o.is_err() {
+                    break;
+                }
+            }
+            before += step.weight();
+        }
+        if o.is_ok() {
+            state.lock().unwrap().0[1] = (1.0, String::new());
+            show();
+        }
         (v.join().unwrap(), o)
     });
-    state.lock().unwrap()[0].0 = 1.0;
-    state.lock().unwrap()[1].0 = 1.0;
     ctx.stats.has_video = vctx.stats.has_video;
     ctx.stats.orig_video_size_mb = vctx.stats.orig_video_size_mb;
     ctx.stats.clean_video_size_mb = vctx.stats.clean_video_size_mb;
@@ -757,6 +832,11 @@ fn execute(steps: &'static [StepKind], mut ctx: JobContext) {
             j.lesson_id = ctx.lesson.as_ref().map(|l| l.id.clone());
         }),
         Err(StepError::Cancelled) => jobs::update(&id, |j| {
+            j.status = Status::Cancelled;
+            j.message = tr!("job.cancelled");
+        }),
+        // a step that broke because of the cancel (a killed FFmpeg, a dropped request) is a cancel, not a failure
+        Err(StepError::Failed(_)) if ctx.cancelled() => jobs::update(&id, |j| {
             j.status = Status::Cancelled;
             j.message = tr!("job.cancelled");
         }),

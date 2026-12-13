@@ -37,6 +37,7 @@ pub fn startup(repair_mcp: bool) {
             tracing::info!("Removed {n} abandoned chat uploads");
         }
         feedback::cleanup();
+        sweep_job_leftovers();
         if repair_mcp {
             system::repair_mcp_entries();
         }
@@ -45,4 +46,28 @@ pub fn startup(repair_mcp: bool) {
             tracing::info!("Delivered {sent} queued feedback reports");
         }
     });
+}
+
+/// What an interrupted job (the app closed or crashed mid-way) left: its work files in temp, and empty lesson folders
+/// of lessons never saved. Only at start, when no job runs; a non-empty lesson folder is never touched.
+fn sweep_job_leftovers() {
+    let paths = settings::store::paths();
+    if let Ok(entries) = std::fs::read_dir(paths.temp()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let p = e.path();
+            if name.ends_with("_work") && p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else if name.ends_with("_raw.wav") || name.ends_with("_playback.wav") {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(paths.output()) {
+        for e in entries.flatten() {
+            if e.path().is_dir() && std::fs::remove_dir(e.path()).is_ok() {
+                tracing::info!("Removed an empty lesson folder: {}", e.path().display());
+            }
+        }
+    }
 }

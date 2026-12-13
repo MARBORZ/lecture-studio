@@ -280,3 +280,108 @@ pub(crate) fn lines(resp: reqwest::blocking::Response) -> impl Iterator<Item = R
     use std::io::BufRead;
     std::io::BufReader::new(resp).lines().map(|l| l.map_err(AiError::from))
 }
+
+/// Run `n` independent requests on up to `workers` threads, results in order. The requests run on threads of their
+/// own and the caller only waits for them: a cancel (polled here every quarter second) returns at once, and a
+/// request still in flight is left to finish in the background, its answer dropped. The first error stops taking new
+/// work and is returned. `on_done(k)` runs on the caller's thread after each finished request, for progress.
+pub fn parallel<T: Send + 'static>(
+    n: usize,
+    workers: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_done: &mut dyn FnMut(usize),
+    task: impl Fn(usize, &dyn Fn() -> bool) -> Result<T> + Send + Sync + 'static,
+) -> Result<Vec<T>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let task = Arc::new(task);
+    let next = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T>)>();
+    for _ in 0..workers.clamp(1, n.max(1)) {
+        let (tx, next, stop, task) = (tx.clone(), next.clone(), stop.clone(), task.clone());
+        std::thread::spawn(move || {
+            let is_stopped = || stop.load(Ordering::SeqCst);
+            while !is_stopped() {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= n {
+                    break;
+                }
+                let r = task(i, &is_stopped);
+                if tx.send((i, r)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let mut done = 0;
+    while done < n {
+        if cancelled() {
+            stop.store(true, Ordering::SeqCst);
+            return Err(AiError::Cancelled);
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok((i, Ok(v))) => {
+                slots[i] = Some(v);
+                done += 1;
+                on_done(done);
+            }
+            Ok((_, Err(e))) => {
+                stop.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(AiError::Other("request thread ended".into())),
+        }
+    }
+    Ok(slots.into_iter().map(|s| s.expect("every request finished")).collect())
+}
+
+/// A request on its own thread, cancellable at once (see `parallel`).
+pub fn cancellable<T: Send + 'static>(cancelled: &dyn Fn() -> bool, task: impl Fn() -> Result<T> + Send + Sync + 'static) -> Result<T> {
+    Ok(parallel(1, 1, cancelled, &mut |_| {}, move |_, _| task())?.remove(0))
+}
+
+/// How many requests of one job may run at once: cloud APIs take several; a local model answers one at a time.
+pub fn workers_for(p: Provider) -> usize {
+    if p == Provider::Local { 1 } else { 4 }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::{AiError, parallel};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn keeps_order_and_runs_at_once() {
+        let t = Instant::now();
+        let mut seen = 0;
+        let out = parallel(4, 4, &|| false, &mut |k| seen = k, |i, _| {
+            std::thread::sleep(Duration::from_millis(300 - 50 * i as u64));
+            Ok(i * 10)
+        })
+        .unwrap();
+        assert_eq!(out, vec![0, 10, 20, 30]);
+        assert_eq!(seen, 4);
+        assert!(t.elapsed() < Duration::from_millis(600), "the requests did not overlap");
+    }
+
+    #[test]
+    fn first_error_wins() {
+        let r = parallel(3, 1, &|| false, &mut |_| {}, |i, _| if i == 1 { Err(AiError::Other("boom".into())) } else { Ok(i) });
+        assert!(matches!(r, Err(AiError::Other(m)) if m == "boom"));
+    }
+
+    #[test]
+    fn cancel_returns_without_waiting() {
+        let t = Instant::now();
+        let r = parallel(1, 1, &|| t.elapsed() > Duration::from_millis(200), &mut |_| {}, |_, _| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(())
+        });
+        assert!(matches!(r, Err(AiError::Cancelled)));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+}

@@ -53,23 +53,35 @@ pub fn write(
     let longest = systems.iter().max_by_key(|s| s.len()).unwrap();
     let limit = part_limit(provider, longest);
     let chunks = split_lines(transcript, limit);
-    if chunks.len() == 1 {
+    // every request on a thread of its own (a fresh client of the same provider and model): a cancel returns at once
+    let (p, model) = (provider.provider(), provider.model().to_string());
+    let fresh = move || super::get(p, Some(&model)).map_err(AiError::Other);
+    let n = chunks.len();
+    let started = std::time::Instant::now();
+    if n == 1 {
         progress(0.1, &tr!("audit.start"));
-        let raw = provider.generate_text(&prompts::audit_prompt(transcript, timed), &systems[0])?;
+        let (prompt, system) = (prompts::audit_prompt(transcript, timed), systems[0].clone());
+        let raw = super::cancellable(cancelled, move || fresh()?.generate_text(&prompt, &system))?;
+        tracing::info!("audit: one request, {} chars in {:.1}s", transcript.chars().count(), started.elapsed().as_secs_f64());
         return Ok(clean_output(&raw, duration, timed));
     }
-    let n = chunks.len();
-    let mut notes = Vec::with_capacity(n);
-    for (i, chunk) in chunks.iter().enumerate() {
-        if cancelled() {
-            return Err(AiError::Cancelled);
-        }
-        progress(i as f64 / (n + 1) as f64, &tr!("audit.part", i = i + 1, n = n));
-        notes.push(provider.generate_text(&prompts::chunk_notes_prompt(chunk, i + 1, n), &systems[1])?);
-    }
+    // the parts' notes at once (a cloud API takes several requests; a local model one at a time)
+    progress(0.05, &tr!("audit.part", i = 1, n = n));
+    let workers = super::workers_for(p);
+    let (chunks_owned, notes_system, fresh_part) = (chunks.clone(), systems[1].clone(), fresh.clone());
+    let notes = super::parallel(
+        n,
+        workers,
+        cancelled,
+        &mut |done| progress(done as f64 / (n + 1) as f64, &tr!("audit.part", i = (done + 1).min(n), n = n)),
+        move |i, _| fresh_part()?.generate_text(&prompts::chunk_notes_prompt(&chunks_owned[i], i + 1, n), &notes_system),
+    )?;
+    tracing::info!("audit: {n} parts ({workers} at once) in {:.1}s", started.elapsed().as_secs_f64());
     progress(n as f64 / (n + 1) as f64, &tr!("audit.merge"));
     let joined = fit_notes(provider, notes, limit, &systems[2])?;
-    let raw = provider.generate_text(&joined, &systems[2])?;
+    let merge_system = systems[2].clone();
+    let raw = super::cancellable(cancelled, move || fresh()?.generate_text(&joined, &merge_system))?;
+    tracing::info!("audit: merged, {:.1}s in all", started.elapsed().as_secs_f64());
     Ok(clean_output(&raw, duration, timed))
 }
 

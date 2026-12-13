@@ -41,6 +41,31 @@ impl std::error::Error for MediaError {}
 
 pub type Result<T> = std::result::Result<T, MediaError>;
 
+/// What a job thread's FFmpeg runs watch: its cancel (the process is killed at once) and, for a long encode, where
+/// to report how much of the expected output is written (`expected_sec` of output = 1.0).
+#[derive(Clone)]
+pub struct Watch {
+    pub cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pub progress: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, f64)>,
+}
+
+thread_local! {
+    static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every FFmpeg it starts on this thread watched.
+pub fn watched<R>(w: Watch, f: impl FnOnce() -> R) -> R {
+    let before = WATCH.with(|c| c.replace(Some(w)));
+    let r = f();
+    WATCH.with(|c| *c.borrow_mut() = before);
+    r
+}
+
+/// The fraction a progress cell holds (stored as f64 bits).
+pub fn fraction(cell: &std::sync::atomic::AtomicU64) -> f64 {
+    f64::from_bits(cell.load(Ordering::Relaxed))
+}
+
 fn tool(name: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let mut dirs: Vec<PathBuf> = std::env::var_os("LECTURE_STUDIO_FFMPEG_DIR").map(PathBuf::from).into_iter().collect();
@@ -88,23 +113,62 @@ fn command(exe: &Path) -> Command {
 }
 
 /// Errors only on stderr (no banner, no stats): a failure message is the reason, not the tail of a progress log.
+/// Watched (see `watched`): a cancel kills FFmpeg at once, and the encode's progress is read from `-progress`.
 pub fn run_ffmpeg(args: &[String], what: &str) -> Result<()> {
     let exe = require(ffmpeg())?;
-    let out = command(exe)
-        .args(["-hide_banner", "-nostats", "-loglevel", "error"])
+    let watch = WATCH.with(|c| c.borrow().clone());
+    let mut cmd = command(exe);
+    cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
+    let progress = watch.as_ref().and_then(|w| w.progress.clone());
+    if progress.is_some() {
+        cmd.args(["-progress", "pipe:1"]);
+    }
+    let mut child = cmd
         .args(args)
-        .stdout(Stdio::null())
+        .stdout(if progress.is_some() { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| MediaError::Failed(e.to_string()))?;
-    if out.status.success() {
+    let stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut e) = stderr {
+            let _ = std::io::Read::read_to_string(&mut e, &mut text);
+        }
+        text
+    });
+    if let (Some((cell, expected)), Some(out)) = (progress, child.stdout.take()) {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                // out_time_us (out_time_ms is microseconds too, in older builds)
+                if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
+                    if let (Ok(us), true) = (v.trim().parse::<f64>(), expected > 0.0) {
+                        cell.store((us / 1e6 / expected).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+    }
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| MediaError::Failed(e.to_string()))? {
+            break st;
+        }
+        if watch.as_ref().is_some_and(|w| (w.cancelled)()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MediaError::Failed(tr!("job.cancelled")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    if status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err_reader.join().unwrap_or_default();
     let lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
     let detail: String = tail.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
-    let detail = if detail.is_empty() { tr!("media.exit_code", code = out.status.code().unwrap_or(-1)) } else { detail };
+    let detail = if detail.is_empty() { tr!("media.exit_code", code = status.code().unwrap_or(-1)) } else { detail };
     Err(MediaError::Failed(tr!("media.ffmpeg_failed", what = what, detail = detail)))
 }
 

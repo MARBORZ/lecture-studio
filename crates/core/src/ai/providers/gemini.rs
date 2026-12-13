@@ -32,12 +32,14 @@ pub static INFO: Info = Info {
     default_context_tokens: 400_000,
 };
 
+#[derive(Clone)]
 pub struct Gemini {
     pub key: String,
     pub model: String,
 }
 
 /// A file uploaded to the Files API.
+#[derive(Clone)]
 pub struct Uploaded {
     pub name: String,
     pub uri: String,
@@ -62,7 +64,12 @@ impl Gemini {
         contents
     }
 
-    fn body(contents: Vec<Value>, system: &str, config: Value) -> Value {
+    /// Gemini 3 thinks at length by default: "low" answers about twice as fast, and transcripts, audits and chat
+    /// answers need no long hidden reasoning (an audit even lost material in the default mode).
+    fn body(&self, contents: Vec<Value>, system: &str, mut config: Value) -> Value {
+        if self.model.starts_with("gemini-3") {
+            config["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+        }
         let mut b = json!({ "contents": contents, "generationConfig": config });
         if !system.is_empty() {
             b["systemInstruction"] = json!({ "parts": [{ "text": system }] });
@@ -181,27 +188,41 @@ impl Gemini {
             "required": ["segments"],
         });
         let system = prompts::gemini_transcription_instruction(language, vocabulary);
-        let mut out = Vec::new();
         let n = chunks.len();
-        for (i, (chunk, offset)) in chunks.iter().enumerate() {
-            if cancelled() {
-                return Err(AiError::Cancelled);
-            }
-            let f = self.upload(chunk, "audio/mpeg", cancelled)?;
+        // the pieces at once: each is uploaded, transcribed and removed on a thread of its own
+        let (me, list) = (self.clone(), chunks.clone());
+        let parts = super::super::parallel(n, 4, cancelled, &mut |done| progress(done as f64 / n as f64), move |i, stopped| {
+            let (chunk, offset) = &list[i];
+            let f = me.upload(chunk, "audio/mpeg", stopped)?;
             let contents = vec![json!({ "role": "user", "parts": [
                 { "file_data": { "file_uri": f.uri, "mime_type": f.mime } },
                 { "text": "Transcribe this audio verbatim with timestamps." } ] })];
-            let body = Self::body(contents, &system, json!({ "responseMimeType": "application/json", "responseSchema": schema }));
-            let answer = self.generate(&body, cancelled);
-            self.delete(&f);
+            let body = me.body(contents, &system, json!({ "responseMimeType": "application/json", "responseSchema": schema }));
+            let answer = me.generate(&body, stopped);
+            me.delete(&f);
             let parsed: Value = serde_json::from_str(&answer?).unwrap_or(Value::Null);
-            for s in parsed["segments"].as_array().into_iter().flatten() {
-                let start = parse_tc(s["start_time_mm_ss"].as_str().unwrap_or("0")) + offset;
-                let end = parse_tc(s["end_time_mm_ss"].as_str().unwrap_or("0")) + offset;
-                out.push(Phrase { clean_start: start, clean_end: end.max(start + 1.0), text: s["text"].as_str().unwrap_or("").to_string() });
+            Ok(parsed["segments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    let start = parse_tc(s["start_time_mm_ss"].as_str().unwrap_or("0")) + offset;
+                    let end = parse_tc(s["end_time_mm_ss"].as_str().unwrap_or("0")) + offset;
+                    Phrase { clean_start: start, clean_end: end.max(start + 1.0), text: s["text"].as_str().unwrap_or("").to_string() }
+                })
+                .collect::<Vec<_>>())
+        });
+        let out: Vec<Phrase> = match parts {
+            Ok(p) => p.into_iter().flatten().collect(),
+            Err(e) => {
+                if n > 1 {
+                    for (f, _) in &chunks {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                return Err(e);
             }
-            progress((i + 1) as f64 / n as f64);
-        }
+        };
         if n > 1 {
             for (f, _) in &chunks {
                 let _ = std::fs::remove_file(f);
@@ -228,27 +249,33 @@ impl Gemini {
         let result = (|| {
             let n = ((duration / VIDEO_PART_SEC).ceil() as usize).max(1);
             let has_transcript = !transcript_between(0.0, duration).trim().is_empty();
-            let mut notes = Vec::new();
-            for i in 0..n {
-                if cancelled() {
-                    return Err(AiError::Cancelled);
-                }
-                let (a, b) = (i as f64 * VIDEO_PART_SEC, ((i + 1) as f64 * VIDEO_PART_SEC).min(duration));
-                progress((i + 1) as f64 / (n + 1) as f64, &if n > 1 { tr!("audit.video_part", i = i + 1, n = n) } else { tr!("audit.video") });
-                let mut part = json!({ "file_data": { "file_uri": f.uri, "mime_type": f.mime } });
-                if n > 1 {
-                    part["video_metadata"] = json!({ "start_offset": format!("{a:.0}s"), "end_offset": format!("{b:.0}s") });
-                }
-                let contents = vec![json!({ "role": "user", "parts": [part, { "text": prompts::video_audit_prompt(&transcript_between(a, b), i + 1, n) }] })];
-                let system = prompts::video_audit_system(timed, has_transcript, n > 1, language);
-                let body = Self::body(contents, &system, json!({ "temperature": 0.2, "mediaResolution": "MEDIA_RESOLUTION_LOW" }));
-                notes.push(self.generate(&body, cancelled)?);
-            }
+            let system = prompts::video_audit_system(timed, has_transcript, n > 1, language);
+            let texts: Vec<String> = (0..n).map(|i| transcript_between(i as f64 * VIDEO_PART_SEC, ((i + 1) as f64 * VIDEO_PART_SEC).min(duration))).collect();
+            progress(1.0 / (n + 1) as f64, &if n > 1 { tr!("audit.video_part", i = 1, n = n) } else { tr!("audit.video") });
+            // the parts of one uploaded file at once
+            let (me, file) = (self.clone(), f.clone());
+            let mut notes = super::super::parallel(
+                n,
+                4,
+                cancelled,
+                &mut |done| progress((done + 1) as f64 / (n + 1) as f64, &if n > 1 { tr!("audit.video_part", i = (done + 1).min(n), n = n) } else { tr!("audit.video") }),
+                move |i, stopped| {
+                    let (a, b) = (i as f64 * VIDEO_PART_SEC, ((i + 1) as f64 * VIDEO_PART_SEC).min(duration));
+                    let mut part = json!({ "file_data": { "file_uri": file.uri, "mime_type": file.mime } });
+                    if n > 1 {
+                        part["video_metadata"] = json!({ "start_offset": format!("{a:.0}s"), "end_offset": format!("{b:.0}s") });
+                    }
+                    let contents = vec![json!({ "role": "user", "parts": [part, { "text": prompts::video_audit_prompt(&texts[i], i + 1, n) }] })];
+                    let body = me.body(contents, &system, json!({ "temperature": 0.2, "mediaResolution": "MEDIA_RESOLUTION_LOW" }));
+                    me.generate(&body, stopped)
+                },
+            )?;
             let raw = if n == 1 {
                 notes.remove(0)
             } else {
                 progress(n as f64 / (n + 1) as f64, &tr!("audit.video_merge"));
-                self.generate_text(&notes.join("\n\n---\n\n"), &prompts::merge_system(timed, language))?
+                let (me, joined, merge) = (self.clone(), notes.join("\n\n---\n\n"), prompts::merge_system(timed, language));
+                super::super::cancellable(cancelled, move || me.generate_text(&joined, &merge))?
             };
             Ok(clean_output(&raw, Some(duration), timed))
         })();
@@ -266,11 +293,11 @@ impl Chat for Gemini {
     }
 
     fn chat(&self, messages: &[Msg], system: &str, temperature: f64, images: &[Image]) -> Result<String> {
-        self.generate(&Self::body(Self::contents(messages, images), system, json!({ "temperature": temperature })), &|| false)
+        self.generate(&self.body(Self::contents(messages, images), system, json!({ "temperature": temperature })), &|| false)
     }
 
     fn stream_chat(&self, messages: &[Msg], system: &str, temperature: f64, images: &[Image], on_piece: &mut dyn FnMut(&str)) -> Result<()> {
-        let body = Self::body(Self::contents(messages, images), system, json!({ "temperature": temperature }));
+        let body = self.body(Self::contents(messages, images), system, json!({ "temperature": temperature }));
         let url = format!("{API}/v1beta/models/{}:streamGenerateContent?alt=sse", self.model);
         stream_with_retry(
             "Gemini",

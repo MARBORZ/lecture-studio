@@ -75,6 +75,8 @@ impl Compat {
                 let mut p = json!({ "model": self.model, "messages": msgs, "max_completion_tokens": 16_000 });
                 if !REASONING.is_match(&self.model) {
                     p["temperature"] = json!(temperature);
+                } else if self.model.starts_with("gpt-5") {
+                    p["reasoning_effort"] = json!("low"); // the default "medium" spends most of the time thinking
                 }
                 p
             }
@@ -82,6 +84,11 @@ impl Compat {
                 let mut p = json!({ "model": self.model, "messages": msgs, "max_tokens": 8000 });
                 if self.model != "deepseek-reasoner" {
                     p["temperature"] = json!(temperature);
+                }
+                // DeepSeek V4 thinks before every answer by default: off, an audit is 2–3× faster and complete
+                // (measured: 78 s → 32 s on a 54k-character lecture, and the thinking run dropped half the lecture)
+                if self.model != "deepseek-reasoner" {
+                    p["thinking"] = json!({ "type": "disabled" });
                 }
                 p
             }

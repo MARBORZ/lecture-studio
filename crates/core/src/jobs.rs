@@ -158,24 +158,34 @@ pub fn active() -> Vec<Job> {
 pub fn update(id: &str, f: impl FnOnce(&mut Job)) {
     let mut jobs = JOBS.lock().unwrap();
     let Some(job) = jobs.iter_mut().find(|j| j.id == id) else { return };
-    let was_final = !job.status.active();
+    let (was_final, before) = (!job.status.active(), job.status);
     f(job);
+    if was_final && job.status.active() {
+        job.status = before; // a late progress line never brings a finished job back to life
+    }
     if !was_final && !job.status.active() {
         job.finished_at.get_or_insert_with(now_iso);
         remember(job);
     }
 }
 
+/// A running job stops at its next check (FFmpeg and AI requests at once); a queued one is cancelled right away
+/// (its worker skips it), not left waiting behind the jobs before it.
 pub fn request_cancel(id: &str) -> bool {
     let mut jobs = JOBS.lock().unwrap();
-    match jobs.iter_mut().find(|j| j.id == id && j.status.active()) {
-        Some(j) => {
-            j.cancel_requested = true;
-            j.message = tr!("job.cancelling");
-            true
-        }
-        None => false,
+    let Some(j) = jobs.iter_mut().find(|j| j.id == id && j.status.active()) else { return false };
+    j.cancel_requested = true;
+    if j.status == Status::Pending {
+        j.status = Status::Cancelled;
+        j.message = tr!("job.cancelled");
+        j.finished_at = Some(now_iso());
+        let done = j.clone();
+        drop(jobs);
+        remember(&done);
+    } else {
+        j.message = tr!("job.cancelling");
     }
+    true
 }
 
 pub fn cancel_requested(id: &str) -> bool {
