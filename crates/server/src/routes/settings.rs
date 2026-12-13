@@ -27,6 +27,7 @@ pub fn router() -> Router {
         .route("/api/settings/prompts/{key}", put(save_prompt).delete(reset_prompt))
         .route("/api/settings/test-key", post(test_key))
         .route("/api/settings/local/check", post(check_local))
+        .route("/api/settings/claude-code/login", post(claude_code_login))
 }
 
 fn key_status(s: &AppSettings, p: Provider) -> Value {
@@ -274,4 +275,9 @@ async fn check_local(Json(req): Json<LocalCheck>) -> ApiResult<Json<Value>> {
         Ok(Json(ai::providers::local::inspect(&url)))
     })
     .await
+}
+
+/// A terminal with the user's own `claude` and its sign-in (Anthropic's flow; the app reads nothing of it).
+async fn claude_code_login() -> ApiResult<Json<Value>> {
+    blocking(|| ls_core::claude::open_sign_in().map(|_| Json(json!({ "ok": true }))).map_err(ApiError::bad)).await
 }

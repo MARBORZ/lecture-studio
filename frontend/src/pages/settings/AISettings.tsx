@@ -7,7 +7,7 @@ import { Icon } from '@/components/Icon'
 import { Button, Card, Field, Segmented, Select, Slider, Switch } from '@/components/ui'
 import { KeyField } from '@/features/system/KeyField'
 import { McpCard } from '@/features/system/McpCard'
-import { CLOUD_PROVIDERS, PROVIDER_NAME, useProviderOptions } from '@/features/system/KeyNotice'
+import { CLOUD_PROVIDERS, ClaudeCodeSignIn, PROVIDER_NAME, useProviderOptions } from '@/features/system/KeyNotice'
 import { LocalModelCard } from '@/features/system/LocalModelCard'
 import { formatCount } from '@/lib/format'
 import { useResource } from '@/lib/useResource'
@@ -55,6 +55,12 @@ export function AISettingsSection() {
               onChange={(v) => patch({ claude_code_model: v })}
               options={(models('claude_code').length ? models('claude_code') : [{ value: ai.claude_code_model, label: ai.claude_code_model }])}
             />
+            {ai.claude_code.installed && !ai.claude_code.signed_in && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <span className="text-[12px] text-muted">{t('ai.claudeCode.signIn')}</span>
+                <ClaudeCodeSignIn />
+              </div>
+            )}
           </Field>
           <Field label={t('settings.whisperModel')}>
             <Select value={ai.whisper_model} onChange={(v) => patch({ whisper_model: v })} options={['large-v3-turbo', 'large-v3', 'medium', 'small'].map((m) => ({ value: m, label: m }))} />

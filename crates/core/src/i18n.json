@@ -2,8 +2,9 @@
  "en": {
   "ai.claude_code_empty": "empty answer",
   "ai.claude_code_error": "Claude Code: {error}",
-  "ai.claude_code_login": "Sign in to Claude Code: run `claude` in a terminal",
+  "ai.claude_code_login": "The terminal Claude Code is not signed in. Signing in to the Claude app does not carry over: press \"Sign in to Claude Code\" (Settings → AI) or run `claude` and /login in a terminal",
   "ai.claude_code_missing": "Claude Code is not installed. Install it and sign in: run `claude` in a terminal",
+  "ai.claude_code_terminal_failed": "Could not open a terminal. Run `claude` and /login in a terminal yourself",
   "ai.claude_code_timeout": "Claude Code did not answer in {minutes} min",
   "ai.error": "AI error: {error}",
   "ai.file_rejected": "{provider} did not accept the file {name}",
@@ -188,8 +189,9 @@
  "ru": {
   "ai.claude_code_empty": "пустой ответ",
   "ai.claude_code_error": "Claude Code: {error}",
-  "ai.claude_code_login": "Войдите в Claude Code: запустите `claude` в терминале",
+  "ai.claude_code_login": "Claude Code в терминале не вошёл в аккаунт. Вход в приложении Claude сюда не переносится: нажмите «Войти в Claude Code» (Настройки → ИИ) или выполните `claude` и /login в терминале",
   "ai.claude_code_missing": "Claude Code не найден. Установите его и войдите: запустите `claude` в терминале",
+  "ai.claude_code_terminal_failed": "Не удалось открыть терминал. Выполните `claude` и /login в терминале сами",
   "ai.claude_code_timeout": "Claude Code не ответил за {minutes} мин",
   "ai.error": "Ошибка ИИ: {error}",
   "ai.file_rejected": "{provider} не принял файл {name}",

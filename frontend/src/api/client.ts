@@ -122,6 +122,8 @@ export const api = {
   downloadVideo: (url: string, title: string) => request<Job>('POST', '/api/videos/download', { url, title }),
   downloader: () => get<DownloaderInfo>('/api/videos/downloader'),
   updateDownloader: () => request<DownloaderInfo>('POST', '/api/videos/downloader/update'),
+  /** A terminal with the user's own `claude` and its sign-in (Anthropic's flow). */
+  claudeCodeLogin: () => request<{ ok: boolean }>('POST', '/api/settings/claude-code/login'),
   checkLocal: (base_url: string) => request<LocalServer>('POST', '/api/settings/local/check', { base_url }),
   checkHotkey: (action: string, combo: string) => request<HotkeyCheck>('POST', '/api/settings/hotkeys/check', { action, combo }),
   changeDataDir: (path: string, mode: 'attach' | 'move') => request<SettingsView>('POST', '/api/settings/data-dir', { path, mode }),

@@ -1,5 +1,7 @@
 import { Cloud, Cpu, KeyRound, SquareTerminal } from 'lucide-react'
+import { useEffect } from 'react'
 import { Link } from 'react-router'
+import { api } from '@/api/client'
 import type { AIProvider } from '@/api/types'
 import { useUI } from '@/app/AppProvider'
 import { Icon } from '@/components/Icon'
@@ -44,6 +46,32 @@ export function useProviderOptions(): { value: AIProvider; label: string; hint: 
   ]
 }
 
+/**
+ * "Sign in to Claude Code": a terminal opens with the user's own `claude` and its sign-in (Anthropic's flow; the app
+ * reads nothing of it). Signing in to the Claude app does not sign in the terminal one. When the window gets the
+ * focus back, the status is read again.
+ */
+export function ClaudeCodeSignIn({ className }: { className?: string }) {
+  const { t, settings, toast, reloadSettings } = useUI()
+  const signedIn = Boolean(settings?.ai.claude_code.signed_in)
+  useEffect(() => {
+    if (signedIn) return
+    const again = () => void reloadSettings()
+    window.addEventListener('focus', again)
+    return () => window.removeEventListener('focus', again)
+  }, [signedIn, reloadSettings])
+  if (!settings?.ai.claude_code.installed || signedIn) return null
+  return (
+    <button
+      type="button"
+      className={cn('rounded-lg bg-fg px-3 py-1.5 text-[12.5px] font-medium text-bg hover:bg-soft', className)}
+      onClick={() => api.claudeCodeLogin().then(() => toast(t('keys.claudeCodeOpened'))).catch((e) => toast(e.message, 'error'))}
+    >
+      {t('keys.claudeCodeSignIn')}
+    </button>
+  )
+}
+
 /** The provider to start with: the preferred one if it has a key, otherwise one that has. */
 export function pickProvider(preferred: AIProvider, keys: Record<AIProvider, boolean>): AIProvider {
   if (keys[preferred]) return preferred
@@ -78,6 +106,7 @@ export function KeyNotice({ provider, onSwitch, className }: { provider?: AIProv
           {t('keys.switchTo', { name: PROVIDER_NAME[other] })}
         </button>
       )}
+      {claudeCode && <ClaudeCodeSignIn />}
       <Link to="/settings/ai" className="rounded-lg bg-fg px-3 py-1.5 text-[12.5px] font-medium text-bg hover:bg-soft">
         {t('keys.open')}
       </Link>

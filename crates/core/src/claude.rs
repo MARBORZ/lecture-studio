@@ -45,3 +45,29 @@ fn ask_status() -> bool {
     out.status.success()
         && serde_json::from_slice::<serde_json::Value>(&out.stdout).ok().and_then(|v| v.get("loggedIn").and_then(|b| b.as_bool())) == Some(true)
 }
+
+/// Open a terminal window running the user's own `claude`: its sign-in is Anthropic's own flow (rule 9), the app
+/// only starts the program and reads nothing of it. The status is asked again afterwards.
+pub fn open_sign_in() -> Result<(), String> {
+    let exe = claude_bin().ok_or_else(|| crate::tr!("ai.claude_code_missing"))?;
+    forget_status();
+    let exe = exe.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    {
+        let quoted = format!("'{}'", exe.replace('\'', "'\\''"));
+        let script = format!("tell application \"Terminal\"\n activate\n do script \"{} /login\"\nend tell", quoted.replace('\\', "\\\\").replace('"', "\\\""));
+        let ok = Command::new("osascript").arg("-e").arg(script).stdin(Stdio::null()).status().map_err(|e| e.to_string())?.success();
+        if !ok {
+            return Err(crate::tr!("ai.claude_code_terminal_failed"));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        Command::new("cmd").args(["/c", "start", "", "cmd", "/k"]).arg(&exe).arg("/login").spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Command::new("x-terminal-emulator").arg("-e").arg(&exe).arg("/login").spawn().map(|_| ()).map_err(|_| crate::tr!("ai.claude_code_terminal_failed"))
+    }
+}
