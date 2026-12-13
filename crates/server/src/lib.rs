@@ -20,6 +20,7 @@ pub fn router(ui_dir: PathBuf) -> Router {
         .merge(routes::settings::router())
         .merge(routes::projects::router())
         .merge(routes::lessons::router())
+        .merge(routes::diary::router())
         .merge(routes::jobs::router())
         .merge(routes::system::router())
         .fallback_service(ui)

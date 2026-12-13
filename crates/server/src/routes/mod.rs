@@ -1,3 +1,4 @@
+pub mod diary;
 pub mod jobs;
 pub mod lessons;
 pub mod projects;

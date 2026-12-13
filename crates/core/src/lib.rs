@@ -3,6 +3,7 @@
 pub mod claude;
 pub mod config;
 pub mod covers;
+pub mod diary;
 pub mod fs;
 pub mod hotkeys;
 pub mod i18n;
