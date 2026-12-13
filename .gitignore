@@ -29,3 +29,7 @@ node_modules/
 .claude/
 CLAUDE.md
 AGENTS.md
+
+# Rust / Tauri
+/target/
+/src-tauri/gen/

@@ -1,0 +1,18 @@
+[package]
+name = "lecture-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lecture Studio: lectures into clean video, transcripts and notes"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ls-core.workspace = true
+ls-server.workspace = true
