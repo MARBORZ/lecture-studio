@@ -530,3 +530,187 @@ mod tests {
         assert_eq!(back["pipeline"]["video_resolution"], "1080p");
     }
 }
+
+/// Settings on disk, read through an mtime cache on every access, so the app and the MCP server see the same values.
+pub mod store {
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    use super::AppSettings;
+    use crate::config;
+    use crate::fs::{read_json, write_json};
+
+    struct Cache {
+        mtime: Option<SystemTime>,
+        settings: AppSettings,
+    }
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    /// Where a fresh install keeps its library (existing installs keep whatever settings.json says).
+    pub fn default_data_dir() -> std::path::PathBuf {
+        dirs::home_dir().unwrap_or_default().join("Lecture Studio")
+    }
+
+    fn mtime() -> Option<SystemTime> {
+        std::fs::metadata(config::settings_file()).and_then(|m| m.modified()).ok()
+    }
+
+    pub fn get() -> AppSettings {
+        let mut cache = CACHE.lock().unwrap();
+        let now = mtime();
+        if let Some(c) = cache.as_ref().filter(|c| c.mtime == now && now.is_some()) {
+            return c.settings.clone();
+        }
+        let raw: Option<serde_json::Value> = read_json(&config::settings_file());
+        let settings = match raw {
+            Some(v) => AppSettings::from_value(&v, &default_data_dir()),
+            None => {
+                let s = AppSettings::new(&default_data_dir());
+                let _ = write_json(&config::settings_file(), &s); // first run: the file the next start reads
+                s
+            }
+        };
+        *cache = Some(Cache { mtime: mtime(), settings: settings.clone() });
+        settings
+    }
+
+    pub fn save(mut settings: AppSettings) -> std::io::Result<AppSettings> {
+        settings.normalize();
+        let mut cache = CACHE.lock().unwrap();
+        write_json(&config::settings_file(), &settings)?;
+        *cache = Some(Cache { mtime: mtime(), settings: settings.clone() });
+        Ok(settings)
+    }
+
+    /// Read-modify-write under the cache lock.
+    pub fn update(f: impl FnOnce(&mut AppSettings)) -> std::io::Result<AppSettings> {
+        let mut s = get();
+        f(&mut s);
+        save(s)
+    }
+
+    pub fn paths() -> super::Paths {
+        get().paths()
+    }
+}
+
+/// A change from Settings: None = unchanged. Keys: "" clears the stored key (falls back to the environment).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AiPatch {
+    pub deepseek_api_key: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub anthropic_api_key: Option<String>,
+    pub deepseek_model: Option<String>,
+    pub gemini_model: Option<String>,
+    pub openai_model: Option<String>,
+    pub anthropic_model: Option<String>,
+    pub claude_code_model: Option<String>,
+    pub whisper_model: Option<String>,
+    pub local_base_url: Option<String>,
+    pub local_model: Option<String>,
+    pub local_thinking: Option<bool>,
+    pub assistant_provider: Option<Provider>,
+    /// Merged; a null value = back to the default.
+    pub context_tokens: Option<BTreeMap<Provider, Option<i64>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SettingsPatch {
+    pub export_dir: Option<String>,
+    pub ui_language: Option<UiLanguage>,
+    pub onboarding_done: Option<bool>,
+    pub theme: Option<Theme>,
+    pub text_scale: Option<i64>,
+    pub boot_animation: Option<bool>,
+    pub video_terms_accepted: Option<bool>,
+    pub beta_updates: Option<bool>,
+    pub queue_limit: Option<i64>,
+    pub compute: Option<ComputeSettings>,
+    pub ai: Option<AiPatch>,
+    pub pipeline: Option<Value>,
+    /// Merged; null = back to the default, "" = off.
+    pub hotkeys: Option<BTreeMap<String, Option<String>>>,
+}
+
+impl SettingsPatch {
+    /// Ranges the API refuses (as the Python app did) instead of clamping.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.text_scale.is_some_and(|v| !(TEXT_SCALE.0..=TEXT_SCALE.1).contains(&v)) {
+            return Err(format!("text_scale: {}..{}", TEXT_SCALE.0, TEXT_SCALE.1));
+        }
+        if self.queue_limit.is_some_and(|v| !(QUEUE_LIMIT.0..=QUEUE_LIMIT.2).contains(&v)) {
+            return Err(format!("queue_limit: {}..{}", QUEUE_LIMIT.0, QUEUE_LIMIT.2));
+        }
+        Ok(())
+    }
+
+    /// The settings after this change. A hotkey problem refuses the whole patch (nothing is saved).
+    pub fn apply(self, mut s: AppSettings) -> Result<AppSettings, crate::hotkeys::Problem> {
+        if let Some(v) = self.export_dir {
+            s.export_dir = if v.trim().is_empty() { String::new() } else { expand(&v) };
+        }
+        macro_rules! set {
+            ($($f:ident),*) => { $( if let Some(v) = self.$f { s.$f = v; } )* };
+        }
+        set!(ui_language, onboarding_done, theme, text_scale, boot_animation, video_terms_accepted, beta_updates, queue_limit, compute);
+        if let Some(p) = self.pipeline {
+            s.pipeline = PipelineDefaults::from_value(p);
+        }
+        if let Some(h) = self.hotkeys.filter(|h| !h.is_empty()) {
+            s.hotkeys = crate::hotkeys::apply(&s.hotkeys, &h, crate::hotkeys::IS_MAC)?;
+        }
+        if let Some(ai) = self.ai {
+            macro_rules! text {
+                ($($f:ident),*) => { $( if let Some(v) = ai.$f { s.ai.$f = v.trim().to_string(); } )* };
+            }
+            text!(deepseek_api_key, gemini_api_key, openai_api_key, anthropic_api_key, deepseek_model, gemini_model, openai_model,
+                  anthropic_model, claude_code_model, whisper_model, local_base_url, local_model);
+            if let Some(v) = ai.local_thinking {
+                s.ai.local_thinking = v;
+            }
+            if let Some(v) = ai.assistant_provider {
+                s.ai.assistant_provider = v;
+            }
+            for (provider, tokens) in ai.context_tokens.unwrap_or_default() {
+                match tokens {
+                    Some(t) => s.ai.context_tokens.insert(provider, t),
+                    None => s.ai.context_tokens.remove(&provider),
+                };
+            }
+        }
+        s.normalize();
+        Ok(s)
+    }
+}
+
+/// "~/x" -> the home folder; other paths as given.
+pub fn expand(path: &str) -> String {
+    let p = path.trim();
+    match p.strip_prefix("~") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches(['/', '\\'])).to_string_lossy().into_owned(),
+        None => p.to_string(),
+    }
+}
+
+/// An API key: the stored one, else the environment (DEEPSEEK_API_KEY …).
+pub fn api_key(s: &AppSettings, p: Provider) -> String {
+    let stored = s.ai.key(p);
+    if !stored.is_empty() {
+        return stored.to_string();
+    }
+    env_name(p).and_then(|n| std::env::var(n).ok()).unwrap_or_default()
+}
+
+pub fn env_name(p: Provider) -> Option<&'static str> {
+    Some(match p {
+        Provider::Deepseek => "DEEPSEEK_API_KEY",
+        Provider::Gemini => "GEMINI_API_KEY",
+        Provider::Openai => "OPENAI_API_KEY",
+        Provider::Anthropic => "ANTHROPIC_API_KEY",
+        _ => return None,
+    })
+}

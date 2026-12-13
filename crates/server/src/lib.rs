@@ -1,5 +1,8 @@
 //! The REST API the React app calls (`/api/...`) plus the built UI, on one local address.
 
+pub mod error;
+pub mod routes;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -12,7 +15,14 @@ pub fn router(ui_dir: PathBuf) -> Router {
     let index = ui_dir.join("index.html");
     // Any path the API does not know is the single-page app (react-router decides).
     let ui = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index));
-    Router::new().route("/api/health", get(health)).fallback_service(ui)
+    Router::new()
+        .route("/api/health", get(health))
+        .merge(routes::settings::router())
+        .merge(routes::projects::router())
+        .merge(routes::lessons::router())
+        .merge(routes::jobs::router())
+        .merge(routes::system::router())
+        .fallback_service(ui)
 }
 
 async fn health() -> Json<Value> {
