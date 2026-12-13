@@ -579,6 +579,11 @@ pub mod store {
         settings.normalize();
         let mut cache = CACHE.lock().unwrap();
         write_json(&config::settings_file(), &settings)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt; // it holds API keys
+            let _ = std::fs::set_permissions(config::settings_file(), std::fs::Permissions::from_mode(0o600));
+        }
         *cache = Some(Cache { mtime: mtime(), settings: settings.clone() });
         Ok(settings)
     }

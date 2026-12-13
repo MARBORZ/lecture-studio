@@ -12,7 +12,8 @@ pub fn router() -> Router {
 }
 
 async fn status() -> Json<Value> {
-    Json(json!({ "busy": false, "reasons": [], "pid": std::process::id(), "version": config::APP_VERSION, "ffmpeg": true }))
+    let reasons = ls_core::jobs::busy_reasons();
+    Json(json!({ "busy": !reasons.is_empty(), "reasons": reasons, "pid": std::process::id(), "version": config::APP_VERSION, "ffmpeg": ls_core::media::available() }))
 }
 
 async fn update() -> Json<Value> {

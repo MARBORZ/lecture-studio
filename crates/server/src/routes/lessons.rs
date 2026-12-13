@@ -20,6 +20,7 @@ pub fn router() -> Router {
         .route("/api/lessons/{id}", get(full).patch(update).delete(delete))
         .route("/api/lessons/{id}/media/{kind}", get(media))
         .route("/api/lessons/{id}/files/{kind}", get(download))
+        .route("/api/lessons/{id}/transcribe", axum::routing::post(transcribe))
 }
 
 #[derive(Deserialize, Default)]
@@ -97,4 +98,31 @@ async fn download(Path((id, kind)): Path<(String, String)>, req: Request<Body>) 
     .await?;
     // the lesson's own file has a known type; an original recording's is guessed from its extension
     Ok(super::send_file(&path, own.then_some(mime), Some(&name), req).await)
+}
+
+#[derive(Deserialize)]
+struct TranscribeRequest {
+    #[serde(default = "whisper")]
+    transcriber: String,
+}
+
+fn whisper() -> String {
+    "whisper".into()
+}
+
+/// Recognize speech again from the lesson's clean audio; the media is kept.
+async fn transcribe(Path(id): Path<String>, Json(req): Json<TranscribeRequest>) -> ApiResult<Json<ls_core::jobs::Job>> {
+    blocking(move || {
+        let l = lesson(&id)?;
+        if LessonFiles::media(&l, false).is_none() {
+            return Err(ApiError::bad(tr!("lesson.no_audio")));
+        }
+        let mut defaults = serde_json::to_value(ls_core::settings::store::get().pipeline).unwrap();
+        defaults["transcriber"] = json!(req.transcriber);
+        defaults["video"] = json!("none");
+        defaults["project_id"] = json!(l.project_id);
+        let options = ls_core::pipeline::JobOptions::from_value(defaults);
+        ls_core::pipeline::start_transcription(l, options).map(Json).map_err(|e| ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, e))
+    })
+    .await
 }

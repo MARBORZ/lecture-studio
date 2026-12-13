@@ -31,8 +31,13 @@ fn main() {
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Lecture Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building Lecture Studio")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                ls_core::whisper::unload(); // docs/BUGS.md B5: a loaded model makes Metal's teardown crash at exit
+            }
+        });
 }
 
 /// The built React UI: bundled with the app, or frontend/dist in development.
