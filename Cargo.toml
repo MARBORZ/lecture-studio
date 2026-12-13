@@ -6,7 +6,6 @@ members = ["crates/core", "crates/server", "src-tauri"]
 version = "1.0.0-alpha.22"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/MARBORZ/lecture-studio"
 
 [workspace.dependencies]
 anyhow = "1"
