@@ -4,15 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# CUDA for whisper.cpp on Windows/Linux builds with an NVIDIA toolkit (the Windows release turns it on)
+cuda = ["whisper-rs/cuda"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
+tracing.workspace = true
 regex.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 fs4.workspace = true
 sha1.workspace = true
 hex.workspace = true
-tracing.workspace = true
+hound.workspace = true
+num_cpus.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { workspace = true, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+whisper-rs = { workspace = true }

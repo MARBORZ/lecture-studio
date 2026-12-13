@@ -1,0 +1,781 @@
+//! The processing pipeline: one recording -> a lesson. Steps run one job at a time on a worker thread (Whisper and
+//! FFmpeg fill the machine anyway); within a job the video encode and the transcription run at once when that pays off
+//! (recognition on a GPU, not in quiet mode). Progress maps each step's fraction onto the job's percentage.
+//!
+//!   extract    16 kHz WAV (speech detection, Whisper) and 48 kHz WAV (the clean MP3), the frame rate
+//!   vad        Silero speech spans, snapped to video frames so audio and video cut identically
+//!   audio      clean_speech.mp3 + time_map.json (or the recording's own timeline: no cutting / "original")
+//!   video      jump-cut or compressed video, or the original file kept as is
+//!   transcribe Whisper on the clean speech -> segments.json and the derived files
+//!   audit      the notes, by the chosen AI provider (registered by the AI layer: set_audit_writer)
+//!   save       the lesson row
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::compute::{self, Backend};
+use crate::fs::{remove_dir, remove_file, write_json, write_text};
+use crate::jobs::{self, Kind, Stage, Stats, Status};
+use crate::media::{self, PLAYBACK_RATE, SPEECH_RATE};
+use crate::models::{INBOX_ID, Lesson, LessonStatus, OriginalKind, SCHEMA_VERSION, Segment};
+use crate::models_store;
+use crate::settings::{AuditMode, AuditSource, PipelineDefaults, Transcriber, VideoOutput, store};
+use crate::storage::{LessonFiles, Lessons, artifacts as a};
+use crate::timeline::{MapEntry, Span, TimeMap, frame_snap};
+use crate::transcripts;
+use crate::tr;
+use crate::vad::{self, VadOptions};
+use crate::whisper;
+
+/// Per-job options: the pipeline defaults plus where the recording comes from and where the lesson goes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobOptions {
+    #[serde(flatten)]
+    pub pipeline: PipelineDefaults,
+    #[serde(default)]
+    pub lesson_title: String,
+    #[serde(default = "inbox")]
+    pub project_id: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub export_after: bool,
+}
+
+fn inbox() -> String {
+    INBOX_ID.into()
+}
+
+impl JobOptions {
+    pub fn from_value(v: serde_json::Value) -> Self {
+        let pipeline = PipelineDefaults::from_value(v.clone());
+        let mut o: JobOptions = serde_json::from_value(v).unwrap_or(JobOptions {
+            pipeline: PipelineDefaults::default(),
+            lesson_title: String::new(),
+            project_id: inbox(),
+            notes: String::new(),
+            local_path: None,
+            export_after: false,
+        });
+        o.pipeline = pipeline; // validated and made consistent
+        o
+    }
+}
+
+#[derive(Debug)]
+pub enum StepError {
+    Cancelled,
+    Failed(String),
+}
+
+impl<E: std::fmt::Display> From<E> for StepError {
+    fn from(e: E) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+type StepResult = Result<(), StepError>;
+
+/// The AI layer's audit: (provider name, compact transcript, clean duration, timed, language, progress) -> markdown.
+pub type AuditWriter = dyn Fn(&AuditRequest, &dyn Fn(f64, &str)) -> Result<String, String> + Send + Sync;
+
+pub struct AuditRequest {
+    pub provider: String,
+    pub transcript: String,
+    pub duration: f64,
+    pub timed: bool,
+    pub language: String,
+    /// Gemini watches the video: the file to watch (an optimized copy is made by the writer).
+    pub video: Option<PathBuf>,
+    pub segments: Vec<Segment>,
+}
+
+static AUDIT_WRITER: OnceLock<Box<AuditWriter>> = OnceLock::new();
+
+pub fn set_audit_writer(f: Box<AuditWriter>) {
+    let _ = AUDIT_WRITER.set(f);
+}
+
+/// State shared by the steps of one job.
+pub struct JobContext {
+    pub job_id: String,
+    pub options: JobOptions,
+    pub media_path: Option<PathBuf>,
+    pub is_uploaded: bool,
+    pub lesson: Option<Lesson>,
+    pub lesson_dir: PathBuf,
+    pub raw_wav: PathBuf,
+    pub playback_wav: PathBuf,
+    pub work_dir: PathBuf,
+    pub fps: Option<f64>,
+    pub orig_duration: f64,
+    pub clean_duration: f64,
+    pub spans: Vec<Span>,
+    pub time_map: TimeMap,
+    pub segments: Vec<Segment>,
+    pub stats: Stats,
+    pub warnings: Vec<String>,
+    pub speech_language: String,
+    pub audit_language: String,
+    pub original_file: String,
+    pub original_kind: OriginalKind,
+}
+
+impl JobContext {
+    pub fn new(job_id: &str, options: JobOptions, media_path: Option<PathBuf>, is_uploaded: bool, lesson: Option<Lesson>) -> std::io::Result<Self> {
+        let paths = store::paths();
+        paths.ensure()?;
+        let lesson_dir = paths.lesson_dir(lesson.as_ref().map_or(job_id, |l| l.job_id.as_str()));
+        std::fs::create_dir_all(&lesson_dir)?;
+        let work_dir = paths.temp().join(format!("{job_id}_work"));
+        std::fs::create_dir_all(&work_dir)?;
+        Ok(Self {
+            job_id: job_id.into(),
+            raw_wav: paths.temp().join(format!("{job_id}_raw.wav")),
+            playback_wav: paths.temp().join(format!("{job_id}_playback.wav")),
+            work_dir,
+            lesson_dir,
+            fps: None,
+            orig_duration: 0.0,
+            clean_duration: lesson.as_ref().map_or(0.0, |l| l.clean_duration_sec),
+            spans: Vec::new(),
+            time_map: TimeMap::default(),
+            segments: Vec::new(),
+            stats: Stats::default(),
+            warnings: Vec::new(),
+            speech_language: lesson.as_ref().map(|l| l.speech_language.clone()).unwrap_or_default(),
+            audit_language: lesson.as_ref().map(|l| l.audit_language.clone()).unwrap_or_default(),
+            original_file: lesson.as_ref().map(|l| l.original_file.clone()).unwrap_or_default(),
+            original_kind: lesson.as_ref().map(|l| l.original_kind).unwrap_or_default(),
+            options,
+            media_path,
+            is_uploaded,
+            lesson,
+        })
+    }
+
+    /// Steps add warnings; the job shows all of them (one step must not hide another's).
+    pub fn warn(&mut self, message: String) {
+        tracing::warn!("[{}] {message}", self.job_id);
+        self.warnings.push(message);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        jobs::cancel_requested(&self.job_id)
+    }
+
+    fn check(&self) -> StepResult {
+        if self.cancelled() { Err(StepError::Cancelled) } else { Ok(()) }
+    }
+
+    fn has_video_source(&self) -> bool {
+        self.fps.is_some()
+    }
+
+    /// Whisper's input on the clean timeline: cut from the job's 16 kHz WAV, or (re-recognition of a saved lesson)
+    /// extracted from its clean audio, which already is on the clean timeline.
+    fn speech_wav(&mut self) -> Result<PathBuf, StepError> {
+        let out = self.work_dir.join("speech16.wav");
+        if out.is_file() {
+            return Ok(out);
+        }
+        if self.raw_wav.is_file() {
+            let spans = if self.options.pipeline.cut_silence { self.spans.clone() } else { Vec::new() };
+            media::clean_speech_wav(&self.raw_wav, &spans, &out)?;
+            return Ok(out);
+        }
+        let source = self.lesson.as_ref().and_then(|l| LessonFiles::media(l, false)).ok_or_else(|| StepError::Failed(tr!("step.no_speech_audio")))?;
+        media::extract_wav(&source, &out, SPEECH_RATE, false)?;
+        Ok(out)
+    }
+
+    fn cleanup(&self) {
+        remove_file(&self.raw_wav);
+        remove_file(&self.playback_wav);
+        remove_dir(&self.work_dir);
+        if self.is_uploaded {
+            if let Some(p) = &self.media_path {
+                remove_file(p);
+            }
+        }
+    }
+}
+
+pub type Progress<'a> = &'a (dyn Fn(f64, &str) + Sync);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Extract,
+    Vad,
+    Audio,
+    Video,
+    Transcribe { strict: bool },
+    Audit { strict: bool },
+    Save,
+}
+
+impl StepKind {
+    pub fn stage(self) -> Stage {
+        match self {
+            Self::Extract => Stage::Extract,
+            Self::Vad => Stage::Vad,
+            Self::Audio => Stage::Audio,
+            Self::Video => Stage::Video,
+            Self::Transcribe { .. } => Stage::Transcribe,
+            Self::Audit { .. } => Stage::Audit,
+            Self::Save => Stage::Save,
+        }
+    }
+
+    fn weight(self) -> f64 {
+        match self {
+            Self::Extract | Self::Audio => 1.0,
+            Self::Vad => 2.0,
+            Self::Video => 6.0,
+            Self::Transcribe { .. } => 5.0,
+            Self::Audit { .. } => 3.0,
+            Self::Save => 0.5,
+        }
+    }
+
+    /// Neighbours with the same key need nothing from each other: the runner may run them at once.
+    fn together(self) -> Option<&'static str> {
+        matches!(self, Self::Video | Self::Transcribe { .. }).then_some("media")
+    }
+
+    /// Expected to run for these options (a video step for a file without video is skipped at run time).
+    fn planned(self, o: &PipelineDefaults) -> bool {
+        match self {
+            Self::Vad => o.cut_silence,
+            Self::Video => o.video != VideoOutput::None,
+            Self::Transcribe { .. } => o.transcriber != Transcriber::None,
+            Self::Audit { .. } => o.audit != crate::settings::AuditProvider::None,
+            _ => true,
+        }
+    }
+
+    fn enabled(self, ctx: &JobContext) -> bool {
+        let o = &ctx.options.pipeline;
+        match self {
+            Self::Video => o.video == VideoOutput::Original || (matches!(o.video, VideoOutput::Clean | VideoOutput::Compressed) && ctx.has_video_source()),
+            other => other.planned(o),
+        }
+    }
+
+    /// Next to the video encode only when recognition is not on the CPU (Gemini works in the cloud; a GPU leaves the
+    /// cores to FFmpeg). Whisper on the CPU and x264 would only slow each other down. Never in quiet mode.
+    fn may_overlap(self, ctx: &JobContext) -> bool {
+        let c = store::get().compute;
+        if c.quiet {
+            return false;
+        }
+        match self {
+            Self::Transcribe { .. } => {
+                ctx.options.pipeline.transcriber == Transcriber::Gemini || compute::plan(c.device, c.cpu_threads, c.quiet).backend != Backend::Cpu
+            }
+            _ => true,
+        }
+    }
+}
+
+pub const PROCESS: [StepKind; 7] =
+    [StepKind::Extract, StepKind::Vad, StepKind::Audio, StepKind::Video, StepKind::Transcribe { strict: false }, StepKind::Audit { strict: false }, StepKind::Save];
+pub const TRANSCRIBE: [StepKind; 3] = [StepKind::Transcribe { strict: true }, StepKind::Audit { strict: false }, StepKind::Save];
+pub const AUDIT: [StepKind; 2] = [StepKind::Audit { strict: true }, StepKind::Save];
+
+// ---------------------------------------------------------------- steps
+
+fn extract(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    progress(0.0, &tr!("step.extract"));
+    let input = ctx.media_path.clone().ok_or_else(|| StepError::Failed(tr!("file.not_found")))?;
+    media::check_input(&input)?;
+    let o = ctx.options.pipeline.clone();
+    ctx.fps = if o.video != VideoOutput::None { media::probe_video(&input) } else { None };
+    ctx.orig_duration = media::extract_wav(&input, &ctx.raw_wav, SPEECH_RATE, o.enhance_audio)?;
+    ctx.check()?;
+    if o.keeps_audio_file() {
+        progress(0.5, &tr!("step.extract"));
+        media::extract_wav(&input, &ctx.playback_wav, PLAYBACK_RATE, o.enhance_audio)?;
+    }
+    ctx.stats.orig_duration_sec = (ctx.orig_duration * 1000.0).round() / 1000.0;
+    ctx.stats.fps = (ctx.fps.unwrap_or(0.0) * 1000.0).round() / 1000.0;
+    Ok(())
+}
+
+fn model_progress<'a>(progress: Progress<'a>, what: &str) -> impl Fn(u64, u64) + 'a {
+    let what = what.to_string();
+    move |done, total| {
+        if total > 0 {
+            progress(0.0, &format!("{what}: {:.0} / {:.0} MB", done as f64 / 1048576.0, total as f64 / 1048576.0));
+        }
+    }
+}
+
+fn detect(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    progress(0.0, &tr!("step.vad"));
+    let id = ctx.job_id.clone();
+    let model = models_store::ensure_silero(&model_progress(progress, "Silero VAD"), &|| jobs::cancel_requested(&id))?;
+    let o = &ctx.options.pipeline;
+    let c = store::get().compute;
+    let threads = compute::plan(c.device, c.cpu_threads, c.quiet).threads as i32;
+    let spans = vad::detect_speech(
+        &ctx.raw_wav,
+        &model,
+        &VadOptions { threshold: o.vad_threshold as f32, min_silence_ms: o.min_silence_ms as i32, speech_pad_ms: o.speech_pad_ms as i32, threads },
+    )?;
+    // the same frame-aligned spans drive audio and video, so both clean timelines match exactly
+    ctx.spans = frame_snap(&spans, ctx.fps, Some(ctx.orig_duration));
+    Ok(())
+}
+
+fn audio(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    if ctx.spans.is_empty() {
+        ctx.spans = vec![(0.0, ctx.orig_duration)]; // nothing cut
+    }
+    let o = ctx.options.pipeline.clone();
+    let (time_map, clean): (Vec<MapEntry>, f64) = if o.keeps_audio_file() {
+        progress(0.0, &tr!(if o.cut_silence { "step.clean_audio" } else { "step.compress_audio" }));
+        let r = media::clean_audio(&ctx.playback_wav, &ctx.lesson_dir.join(a::AUDIO), &ctx.spans, &ctx.work_dir)?;
+        (r.time_map, r.clean_duration_sec)
+    } else {
+        // the original recording plays as is: no audio copy, the timeline is the file's own
+        (vec![MapEntry { segment_index: 0, orig_start: 0.0, orig_end: ctx.orig_duration, clean_start: 0.0, clean_end: ctx.orig_duration }], ctx.orig_duration)
+    };
+    write_json(&ctx.lesson_dir.join(a::TIME_MAP), &time_map)?;
+    ctx.stats.speech_segments_count = time_map.len();
+    ctx.time_map = TimeMap::new(time_map);
+    ctx.clean_duration = clean;
+    ctx.stats.clean_duration_sec = clean;
+    ctx.stats.saved_percent = if ctx.orig_duration > 0.0 { ((ctx.orig_duration - clean) / ctx.orig_duration * 1000.0).round() / 10.0 } else { 0.0 };
+    Ok(())
+}
+
+fn video(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    if ctx.options.pipeline.video == VideoOutput::Original {
+        return keep_original(ctx, progress);
+    }
+    let o = ctx.options.pipeline.clone();
+    let c = store::get().compute;
+    let plan = compute::plan(c.device, c.cpu_threads, c.quiet);
+    let encoder = media::pick_encoder(plan.backend == Backend::Cuda);
+    let label = tr!(if encoder == media::Encoder::Nvenc { "step.encoder_gpu" } else { "step.encoder_cpu" });
+    let what = tr!(if o.video == VideoOutput::Clean { "step.video_edit" } else { "step.video_compress" });
+    let resolution = serde_json::to_value(o.video_resolution).unwrap();
+    progress(0.0, &tr!("step.video_progress", what = what, encoder = label, crf = o.video_crf, resolution = resolution.as_str().unwrap_or("")));
+    let spans = if o.cut_silence { ctx.spans.clone() } else { Vec::new() }; // [] = the whole video, nothing cut
+    let input = ctx.media_path.clone().unwrap();
+    let job = media::VideoJob { crf: o.video_crf, resolution: o.video_resolution, encoder, threads: if plan.quiet { plan.threads } else { 0 }, fps: ctx.fps };
+    match job.process(&input, &ctx.lesson_dir.join(a::VIDEO), &spans, &ctx.work_dir) {
+        Ok(r) => {
+            ctx.stats.has_video = true;
+            ctx.stats.orig_video_size_mb = r.orig_size_mb;
+            ctx.stats.clean_video_size_mb = r.clean_size_mb;
+            ctx.stats.video_saved_percent = r.saved_percent;
+            ctx.stats.video_encoder = r.encoder.name().into();
+            ctx.stats.av_drift_sec = ((r.duration_sec - ctx.clean_duration) * 1000.0).round() / 1000.0;
+            if ctx.stats.av_drift_sec.abs() > 0.5 {
+                let drift = format!("{:+.2}", ctx.stats.av_drift_sec);
+                ctx.warn(tr!("step.av_drift", drift = drift));
+            }
+        }
+        Err(e) => ctx.warn(tr!("step.video_failed", error = e)),
+    }
+    Ok(())
+}
+
+fn keep_original(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    progress(0.0, &tr!("step.keep_original"));
+    let source = ctx.media_path.clone().unwrap();
+    if ctx.is_uploaded {
+        // an upload is already a copy: move it into the lesson (same disk, no second copy)
+        let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let name = format!("original.{ext}");
+        std::fs::rename(&source, ctx.lesson_dir.join(&name))?;
+        ctx.is_uploaded = false;
+        ctx.original_file = name;
+    } else {
+        ctx.original_file = source.canonicalize().unwrap_or(source).to_string_lossy().into_owned(); // Eco: stays where it is
+    }
+    ctx.original_kind = if ctx.has_video_source() { OriginalKind::Video } else { OriginalKind::Audio };
+    ctx.stats.has_video = ctx.has_video_source();
+    let problem = media::browser_playback_problem(&LessonFiles::original_of(&ctx.lesson_dir, &ctx.original_file));
+    if !problem.is_empty() {
+        ctx.warn(tr!("step.original_unplayable", problem = problem));
+    }
+    Ok(())
+}
+
+fn transcribe(ctx: &mut JobContext, progress: Progress, strict: bool) -> StepResult {
+    match transcribe_inner(ctx, progress) {
+        Err(StepError::Failed(e)) if !strict => {
+            ctx.segments.clear();
+            ctx.warn(tr!("step.transcript_failed", error = e));
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+fn transcribe_inner(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    let o = ctx.options.pipeline.clone();
+    let s = store::get();
+    if o.transcriber == Transcriber::Gemini {
+        return Err(StepError::Failed("Gemini transcription arrives with the AI layer (Rust port, phase 3)".into()));
+    }
+    let plan = compute::plan(s.compute.device, s.compute.cpu_threads, s.compute.quiet);
+    let where_ = match plan.backend {
+        Backend::Cuda => format!("GPU {}", plan.gpu_name),
+        Backend::Apple => "GPU Apple".into(),
+        Backend::Cpu => tr!("step.cpu_threads", n = plan.threads),
+    };
+    let id = ctx.job_id.clone();
+    let model = models_store::ensure_whisper(&s.ai.whisper_model, &model_progress(progress, &format!("Whisper {}", s.ai.whisper_model)), &|| jobs::cancel_requested(&id))?;
+    ctx.check()?;
+    let wav = ctx.speech_wav()?;
+    progress(0.0, &tr!("step.transcribe_whisper", model = s.ai.whisper_model, where = where_));
+    let cancel_id = ctx.job_id.clone();
+    let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || jobs::cancel_requested(&cancel_id));
+    // whisper reports progress from its own thread: hand it over through a channel-less shared cell
+    let last = Arc::new(Mutex::new(0.0f64));
+    let last_cb = last.clone();
+    let on_progress: Arc<dyn Fn(f64) + Send + Sync> = Arc::new(move |f| *last_cb.lock().unwrap() = f);
+    let req = whisper::Request { wav: &wav, model: &model, language: &o.language, vocabulary: &o.custom_vocabulary };
+    let raw = std::thread::scope(|scope| {
+        // whisper.cpp needs more stack than a thread's default 2 MB (SIGBUS otherwise)
+        let worker = std::thread::Builder::new()
+            .stack_size(BIG_STACK)
+            .spawn_scoped(scope, || whisper::transcribe(&req, &plan, cancelled.clone(), on_progress.clone()))
+            .expect("whisper thread");
+        while !worker.is_finished() {
+            let f = *last.lock().unwrap();
+            progress(f, &tr!("step.transcribe_pct", pct = (f * 100.0) as i64));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        worker.join().unwrap()
+    });
+    let raw = match raw {
+        Ok(r) => r,
+        Err(whisper::Error::Cancelled) => return Err(StepError::Cancelled),
+        Err(whisper::Error::Failed(e)) => return Err(StepError::Failed(e)),
+    };
+    ctx.segments = transcripts::from_clean(&raw, &ctx.time_map);
+    transcripts::write_all(&ctx.lesson_dir, &ctx.segments)?;
+    // the lecture's language: as set for the job, else read from the transcript (decides "recording" audits)
+    ctx.speech_language = if o.language == "ru" || o.language == "en" {
+        o.language.clone()
+    } else {
+        transcripts::detect_language(&ctx.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "))
+    };
+    Ok(())
+}
+
+fn audit(ctx: &mut JobContext, progress: Progress, strict: bool) -> StepResult {
+    let o = ctx.options.pipeline.clone();
+    let provider = o.audit.provider().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let s = store::get();
+    let ui = serde_json::to_value(s.ui_language).unwrap().as_str().unwrap_or("ru").to_string();
+    let choice = serde_json::to_value(o.output_language).unwrap().as_str().unwrap_or("interface").to_string();
+    let language = transcripts::resolve_language(&choice, &ui, &ctx.speech_language);
+    ctx.audit_language = language.clone();
+    let fail = |ctx: &mut JobContext, e: String, label: String| -> StepResult {
+        if strict {
+            return Err(StepError::Failed(e));
+        }
+        ctx.warn(format!("{label}: {e}"));
+        Ok(())
+    };
+    let Some(writer) = AUDIT_WRITER.get() else {
+        return fail(ctx, "the AI layer is not part of this build yet (Rust port, phase 3)".into(), tr!("step.audit_failed"));
+    };
+    let video = (o.audit_source == AuditSource::Video).then(|| {
+        let own = ctx.lesson_dir.join(a::VIDEO);
+        if own.is_file() { own } else { LessonFiles::original_of(&ctx.lesson_dir, &ctx.original_file) }
+    });
+    if video.is_none() && ctx.segments.is_empty() {
+        ctx.warn(tr!("step.audit_empty_transcript"));
+        return Ok(());
+    }
+    let req = AuditRequest {
+        provider,
+        transcript: transcripts::compact(&ctx.segments),
+        duration: ctx.clean_duration,
+        timed: o.audit_mode == AuditMode::SrtTimecodes,
+        language,
+        video,
+        segments: ctx.segments.clone(),
+    };
+    match writer(&req, progress) {
+        Ok(md) => {
+            write_text(&ctx.lesson_dir.join(a::AUDIT), &md)?;
+            Ok(())
+        }
+        Err(_) if ctx.cancelled() => Err(StepError::Cancelled),
+        Err(e) => fail(ctx, e, tr!("step.audit_failed")),
+    }
+}
+
+fn save(ctx: &mut JobContext, progress: Progress) -> StepResult {
+    progress(0.0, &tr!("step.save"));
+    let o = &ctx.options;
+    let mut lesson = ctx.lesson.clone().unwrap_or_else(|| Lesson {
+        id: format!("less_{}", ctx.job_id),
+        job_id: ctx.job_id.clone(),
+        project_id: o.project_id.clone(),
+        title: if o.lesson_title.trim().is_empty() { tr!("lesson.default_title", id = ctx.job_id) } else { o.lesson_title.trim().into() },
+        notes: o.notes.clone(),
+        status: if ctx.segments.is_empty() { LessonStatus::ToReview } else { LessonStatus::InProgress },
+        ..Default::default()
+    });
+    if ctx.lesson.is_none() {
+        lesson.orig_duration_sec = ctx.stats.orig_duration_sec;
+        lesson.clean_duration_sec = ctx.stats.clean_duration_sec;
+        lesson.saved_percent = ctx.stats.saved_percent;
+        lesson.schema_version = SCHEMA_VERSION;
+        lesson.cut_silence = o.pipeline.cut_silence;
+        lesson.original_file = ctx.original_file.clone();
+        lesson.original_kind = ctx.original_kind;
+    }
+    lesson.speech_language = ctx.speech_language.clone();
+    lesson.audit_language = ctx.audit_language.clone();
+    ctx.lesson = Some(Lessons::save(&lesson)?);
+    Ok(())
+}
+
+fn run_step(kind: StepKind, ctx: &mut JobContext, progress: Progress) -> StepResult {
+    match kind {
+        StepKind::Extract => extract(ctx, progress),
+        StepKind::Vad => detect(ctx, progress),
+        StepKind::Audio => audio(ctx, progress),
+        StepKind::Video => video(ctx, progress),
+        StepKind::Transcribe { strict } => transcribe(ctx, progress, strict),
+        StepKind::Audit { strict } => audit(ctx, progress, strict),
+        StepKind::Save => save(ctx, progress),
+    }
+}
+
+// ---------------------------------------------------------------- runner
+
+pub fn planned_stages(steps: &[StepKind], o: &PipelineDefaults) -> Vec<Stage> {
+    steps.iter().filter(|s| s.planned(o)).map(|s| s.stage()).collect()
+}
+
+fn publish(id: &str, stage: Stage, start: f64, weighted: f64, total: f64, message: &str) {
+    let pct = ((start + weighted) / total * 100.0) as i64;
+    jobs::update(id, |j| {
+        j.status = Status::Processing;
+        j.stage = stage;
+        j.progress = pct.min(99);
+        j.message = message.to_string();
+    });
+}
+
+fn run(steps: &[StepKind], ctx: &mut JobContext) -> StepResult {
+    let planned: Vec<StepKind> = steps.iter().copied().filter(|s| s.planned(&ctx.options.pipeline)).collect();
+    let total = planned.iter().map(|s| s.weight()).sum::<f64>().max(1.0);
+    let mut done = 0.0;
+    let mut i = 0;
+    while i < planned.len() {
+        ctx.check()?;
+        let step = planned[i];
+        let partner = planned.get(i + 1).copied().filter(|n| step.together().is_some() && n.together() == step.together());
+        let both_enabled = partner.is_some_and(|p| step.enabled(ctx) && p.enabled(ctx));
+        if let (Some(next), true) = (partner, both_enabled) {
+            if step.may_overlap(ctx) && next.may_overlap(ctx) {
+                together(step, next, ctx, done, total)?;
+                done += step.weight() + next.weight();
+                i += 2;
+                continue;
+            }
+        }
+        if step.enabled(ctx) {
+            let id = ctx.job_id.clone();
+            let (start, w, stage) = (done, step.weight(), step.stage());
+            tracing::info!("[{id}] step {:?}", stage);
+            let progress = move |f: f64, m: &str| publish(&id, stage, start, w * f.clamp(0.0, 1.0), total, m);
+            progress(0.0, "");
+            run_step(step, ctx, &progress)?;
+        }
+        done += step.weight();
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The video encode and the transcription at once. The video works on a copy of what it needs and hands its results
+/// back; the job shows the first unfinished step as its stage and both lines in its message.
+fn together(video_step: StepKind, other: StepKind, ctx: &mut JobContext, start: f64, total: f64) -> StepResult {
+    tracing::info!("[{}] steps at once: video, transcribe", ctx.job_id);
+    let id = ctx.job_id.clone();
+    let state = Arc::new(Mutex::new([(0.0f64, String::new()), (0.0f64, String::new())]));
+    let weights = [video_step.weight(), other.weight()];
+    let stages = [video_step.stage(), other.stage()];
+    let show = {
+        let state = state.clone();
+        let id = id.clone();
+        move || {
+            let s = state.lock().unwrap();
+            let running: Vec<usize> = (0..2).filter(|k| s[*k].0 < 1.0).collect();
+            let message = running.iter().map(|k| s[*k].1.clone()).filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
+            let stage = stages[*running.first().unwrap_or(&0)];
+            publish(&id, stage, start, weights[0] * s[0].0 + weights[1] * s[1].0, total, &message);
+        }
+    };
+    let part = |k: usize| {
+        let state = state.clone();
+        let show = show.clone();
+        move |f: f64, m: &str| {
+            state.lock().unwrap()[k] = (f.clamp(0.0, 0.999), m.to_string());
+            show();
+        }
+    };
+    // the video step reads only what earlier steps set; it gets its own context copy and its results are merged back
+    let mut vctx = shallow_copy(ctx);
+    let (video_progress, other_progress) = (part(0), part(1));
+    let (video_result, other_result) = std::thread::scope(|scope| {
+        let v = std::thread::Builder::new().stack_size(BIG_STACK).spawn_scoped(scope, || run_step(video_step, &mut vctx, &video_progress)).expect("video thread");
+        let o = run_step(other, ctx, &other_progress);
+        (v.join().unwrap(), o)
+    });
+    state.lock().unwrap()[0].0 = 1.0;
+    state.lock().unwrap()[1].0 = 1.0;
+    ctx.stats.has_video = vctx.stats.has_video;
+    ctx.stats.orig_video_size_mb = vctx.stats.orig_video_size_mb;
+    ctx.stats.clean_video_size_mb = vctx.stats.clean_video_size_mb;
+    ctx.stats.video_saved_percent = vctx.stats.video_saved_percent;
+    ctx.stats.video_encoder = vctx.stats.video_encoder.clone();
+    ctx.stats.av_drift_sec = vctx.stats.av_drift_sec;
+    ctx.original_file = vctx.original_file.clone();
+    ctx.original_kind = vctx.original_kind;
+    ctx.is_uploaded = vctx.is_uploaded;
+    ctx.warnings.extend(vctx.warnings.drain(..));
+    // a cancel first, then any failure
+    for r in [&video_result, &other_result] {
+        if matches!(r, Err(StepError::Cancelled)) {
+            return Err(StepError::Cancelled);
+        }
+    }
+    video_result.and(other_result)
+}
+
+fn shallow_copy(c: &JobContext) -> JobContext {
+    JobContext {
+        job_id: c.job_id.clone(),
+        options: c.options.clone(),
+        media_path: c.media_path.clone(),
+        is_uploaded: c.is_uploaded,
+        lesson: c.lesson.clone(),
+        lesson_dir: c.lesson_dir.clone(),
+        raw_wav: c.raw_wav.clone(),
+        playback_wav: c.playback_wav.clone(),
+        work_dir: c.work_dir.join("video"),
+        fps: c.fps,
+        orig_duration: c.orig_duration,
+        clean_duration: c.clean_duration,
+        spans: c.spans.clone(),
+        time_map: c.time_map.clone(),
+        segments: Vec::new(),
+        stats: Stats::default(),
+        warnings: Vec::new(),
+        speech_language: c.speech_language.clone(),
+        audit_language: c.audit_language.clone(),
+        original_file: c.original_file.clone(),
+        original_kind: c.original_kind,
+    }
+}
+
+fn execute(steps: &'static [StepKind], mut ctx: JobContext) {
+    let id = ctx.job_id.clone();
+    media::LOW_PRIORITY.store(store::get().compute.quiet, std::sync::atomic::Ordering::Relaxed);
+    let result = run(steps, &mut ctx);
+    let warning = (!ctx.warnings.is_empty()).then(|| ctx.warnings.join("\n"));
+    match result {
+        Ok(()) => jobs::update(&id, |j| {
+            j.status = Status::Completed;
+            j.stage = Stage::Done;
+            j.progress = 100;
+            j.message = tr!("job.done");
+            j.stats = Some(ctx.stats.clone());
+            j.warning = warning;
+            j.lesson_id = ctx.lesson.as_ref().map(|l| l.id.clone());
+        }),
+        Err(StepError::Cancelled) => jobs::update(&id, |j| {
+            j.status = Status::Cancelled;
+            j.message = tr!("job.cancelled");
+        }),
+        Err(StepError::Failed(e)) => {
+            tracing::error!("[{id}] failed: {e}");
+            jobs::update(&id, |j| {
+                j.status = Status::Error;
+                j.error = Some(e);
+                j.message = tr!("job.failed");
+            })
+        }
+    }
+    ctx.cleanup();
+}
+
+type Task = (&'static [StepKind], JobContext);
+
+/// Threads that run whisper.cpp: its graph code needs more than the default 2 MB.
+const BIG_STACK: usize = 64 << 20;
+
+/// One worker thread: jobs run one at a time, in the order they were queued.
+fn worker() -> &'static Mutex<Sender<Task>> {
+    static W: OnceLock<Mutex<Sender<Task>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = channel::<Task>();
+        std::thread::Builder::new()
+            .name("pipeline".into())
+            .stack_size(BIG_STACK)
+            .spawn(move || {
+                for (steps, ctx) in rx {
+                    if jobs::cancel_requested(&ctx.job_id) {
+                        let id = ctx.job_id.clone();
+                        ctx.cleanup();
+                        jobs::update(&id, |j| {
+                            j.status = Status::Cancelled;
+                            j.message = tr!("job.cancelled");
+                        });
+                        continue;
+                    }
+                    execute(steps, ctx);
+                }
+            })
+            .expect("pipeline thread");
+        Mutex::new(tx)
+    })
+}
+
+pub fn start_processing(options: JobOptions, media_path: PathBuf, is_uploaded: bool) -> Result<jobs::Job, String> {
+    let title = if options.lesson_title.trim().is_empty() { tr!("job.new_lesson") } else { options.lesson_title.trim().to_string() };
+    let job = jobs::create(Kind::Process, &title, planned_stages(&PROCESS, &options.pipeline)).map_err(|e| e.0)?;
+    let ctx = JobContext::new(&job.id, options, Some(media_path), is_uploaded, None).map_err(|e| e.to_string())?;
+    worker().lock().unwrap().send((&PROCESS, ctx)).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+/// Recognize speech of a saved lesson from its clean audio (media is not redone), then the audit if enabled.
+pub fn start_transcription(lesson: Lesson, options: JobOptions) -> Result<jobs::Job, String> {
+    let job = jobs::create(Kind::Process, &tr!("job.transcribe_title", title = lesson.title), planned_stages(&TRANSCRIBE, &options.pipeline)).map_err(|e| e.0)?;
+    let mut ctx = JobContext::new(&job.id, options, None, false, Some(lesson)).map_err(|e| e.to_string())?;
+    ctx.time_map = TimeMap::new(crate::fs::read_json(&ctx.lesson_dir.join(a::TIME_MAP)).unwrap_or_default());
+    worker().lock().unwrap().send((&TRANSCRIBE, ctx)).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+pub fn start_audit(lesson: Lesson, options: JobOptions) -> Result<jobs::Job, String> {
+    let job = jobs::create(Kind::Audit, &tr!("job.audit_title", title = lesson.title), planned_stages(&AUDIT, &options.pipeline)).map_err(|e| e.0)?;
+    let mut ctx = JobContext::new(&job.id, options, None, false, Some(lesson)).map_err(|e| e.to_string())?;
+    ctx.segments = transcripts::load(&ctx.lesson_dir);
+    worker().lock().unwrap().send((&AUDIT, ctx)).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+pub fn lesson_dir_of(job_id: &str) -> PathBuf {
+    store::paths().lesson_dir(job_id)
+}
