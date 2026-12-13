@@ -1,4 +1,4 @@
-from backend.core.media.audio import AudioProcessor, encode_mp3, extract_wav
+from backend.core.media.audio import PLAYBACK_RATE, AudioProcessor, encode_mp3, extract_wav
 from backend.core.media.base import BaseMediaProcessor, MediaError, check_input, ffmpeg_available, probe_duration, verify_ffmpeg
 from backend.core.media.video import VideoProcessor, browser_playback_problem, make_analysis_proxy, probe_video
 
@@ -9,5 +9,5 @@ __all__ = [
     "MediaError",
     "check_input",
     "AudioProcessor", "BaseMediaProcessor", "VideoProcessor",
-    "extract_wav", "ffmpeg_available", "probe_duration", "probe_video", "verify_ffmpeg",
+    "PLAYBACK_RATE", "extract_wav", "ffmpeg_available", "probe_duration", "probe_video", "verify_ffmpeg",
 ]

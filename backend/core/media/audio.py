@@ -16,19 +16,20 @@ from backend.utils.fs import remove_file
 
 logger = logging.getLogger(__name__)
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE = 16000  # speech detection and recognition
+PLAYBACK_RATE = 48000  # the clean MP3 the player plays: 16 kHz would cut everything above 8 kHz (a phone line)
 
 # Highpass 80 Hz + gentle compression + loudness normalisation for OBS voice tracks.
 ENHANCE_FILTER = "highpass=f=80,acompressor=threshold=-21dB:ratio=3:attack=5:release=50,loudnorm=I=-16:TP=-1.5:LRA=11"
 
 
-def extract_wav(input_path: PathLike, wav_path: PathLike, enhance: bool = False) -> float:
-    """Media -> 16 kHz mono PCM WAV. Returns duration in seconds."""
+def extract_wav(input_path: PathLike, wav_path: PathLike, enhance: bool = False, sample_rate: int = SAMPLE_RATE) -> float:
+    """Media -> mono PCM WAV (16 kHz by default). Returns duration in seconds."""
     Path(wav_path).parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-y", "-i", str(input_path), "-vn"]
     if enhance:
         cmd += ["-af", ENHANCE_FILTER]
-    cmd += ["-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", str(wav_path)]
+    cmd += ["-acodec", "pcm_s16le", "-ar", str(sample_rate), "-ac", "1", str(wav_path)]
     run_ffmpeg(cmd, "audio extraction")
     return probe_duration(wav_path)
 

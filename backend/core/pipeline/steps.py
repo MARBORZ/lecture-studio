@@ -12,6 +12,7 @@ from pathlib import Path
 from backend.core import language
 from backend.core.ai import AI, audit
 from backend.core.media import (
+    PLAYBACK_RATE,
     AudioProcessor,
     VideoProcessor,
     browser_playback_problem,
@@ -61,6 +62,7 @@ class JobContext:
         self.lesson_dir: Path = data.lesson_dir(lesson.job_id if lesson else job_id)
         self.lesson_dir.mkdir(parents=True, exist_ok=True)
         self.raw_wav: Path = data.temp / f"{job_id}_raw.wav"
+        self.playback_wav: Path = data.temp / f"{job_id}_playback.wav"  # 48 kHz: what the clean MP3 is cut from
         self.work_dir: Path = data.temp / f"{job_id}_work"
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -109,6 +111,7 @@ class JobContext:
 
     def cleanup(self) -> None:
         remove_file(self.raw_wav)
+        remove_file(self.playback_wav)
         if self.work_dir.exists():
             import shutil
             shutil.rmtree(self.work_dir, ignore_errors=True)
@@ -143,6 +146,8 @@ class ExtractAudioStep(PipelineStep):
         check_input(ctx.media_path)  # also guards paths that skip the API check (MCP, tests)
         ctx.fps = probe_video(ctx.media_path) if ctx.options.video != "none" else None
         ctx.orig_duration = extract_wav(ctx.media_path, ctx.raw_wav, ctx.options.enhance_audio)
+        if ctx.options.keeps_audio_file:
+            extract_wav(ctx.media_path, ctx.playback_wav, ctx.options.enhance_audio, sample_rate=PLAYBACK_RATE)
         ctx.stats.orig_duration_sec = round(ctx.orig_duration, 3)
         ctx.stats.fps = round(ctx.fps or 0.0, 3)
 
@@ -173,7 +178,7 @@ class BuildCleanAudioStep(PipelineStep):
             ctx.spans = [(0.0, ctx.orig_duration)]  # nothing cut
         if ctx.options.keeps_audio_file:
             progress(0, tr("step.clean_audio" if ctx.options.cut_silence else "step.compress_audio"))
-            res = AudioProcessor().process(ctx.raw_wav, ctx.lesson_dir / Artifacts.AUDIO, ctx.spans)
+            res = AudioProcessor(sample_rate=PLAYBACK_RATE).process(ctx.playback_wav, ctx.lesson_dir / Artifacts.AUDIO, ctx.spans)
             time_map, clean = res["time_map"], res["clean_duration_sec"]
         else:  # the original recording plays as is: no audio copy, the timeline is the file's own
             time_map = [{"segment_index": 0, "orig_start": 0.0, "orig_end": ctx.orig_duration, "clean_start": 0.0, "clean_end": ctx.orig_duration}]
@@ -231,7 +236,10 @@ class BuildVideoStep(PipelineStep):
         progress(0, tr("step.video_progress", what=what, encoder=label, crf=ctx.options.video_crf, resolution=ctx.options.video_resolution))
         spans = ctx.spans if ctx.options.cut_silence else []  # [] = the whole video, nothing cut
         try:
-            res = VideoProcessor(ctx.options.video_crf, ctx.options.video_resolution, encoder=encoder, threads=plan.threads if plan.quiet else 0).process(
+            video = VideoProcessor(
+                ctx.options.video_crf, ctx.options.video_resolution, encoder=encoder, threads=plan.threads if plan.quiet else 0, fps=ctx.fps,
+            )
+            res = video.process(
                 ctx.media_path, ctx.lesson_dir / Artifacts.VIDEO, spans
             )
         except Exception as e:
